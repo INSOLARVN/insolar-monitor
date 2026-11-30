@@ -1915,7 +1915,8 @@ async function renderGateways() {
   app.innerHTML = `<div class="page">${header("Gateway INSOLAR", `<span class="pill">${ico("gw", 'style="width:14px;height:14px;color:var(--brand)"')} RS485 · CAN · BMS</span>`, themeBtn(), `<button class="icobtn" id="gAdd" aria-label="Thêm gateway">${ico("plus")}</button>`)}
     <div class="wrap ${viewCls("top", 1)}" style="padding-top:12px"><div class="note">Gateway là mạch ESP32 gắn tại nhà khách: đọc inverter qua RS485 (hoặc qua dongle Solarman trong mạng LAN), nghe CAN-H/CAN-L giữa pin và inverter, đọc BMS từng cell, và nhận lệnh cài đặt từ xa.</div>
     <div class="note mt"><b>Bộ chuyển đổi pin INSOLAR BMS</b> (pin xe VinFast… chạy với biến tần HV): thêm gateway, chọn dòng <b>"Bộ chuyển đổi pin INSOLAR BMS"</b>, rồi nhập 3 dòng thông tin vào mạch. <!-- MỚI (30/11/2026) -->
-      <div class="row2 mt"><a class="btn" href="/download/INSOLAR-NapFirmware.zip" download>Tải phần mềm nạp firmware (Windows)</a><a class="btn" href="/download/INSOLAR-BMS-firmware.zip" download>Tải firmware (cập nhật qua Wi-Fi)</a></div></div>
+      <div class="row2 mt"><a class="btn" href="/download/INSOLAR-NapFirmware.zip" download>Tải phần mềm nạp firmware (Windows)</a><a class="btn" href="/download/INSOLAR-BMS-firmware.zip" download>Tải firmware (cập nhật qua Wi-Fi)</a></div>
+      <a class="btn full mt" href="/download/huong-dan-insolar-bms.html" target="_blank" rel="noopener">Hướng dẫn lắp đặt và kết nối</a></div>
     <div id="gl" class="slist mt"><div class="spin"></div></div></div></div>`;
   $("#gAdd").onclick = () => gatewayForm();
   if (!S.profiles) S.profiles = await api("/api/profiles").catch(() => []);

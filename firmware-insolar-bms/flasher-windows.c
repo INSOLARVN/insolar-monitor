@@ -268,9 +268,9 @@ static void finish_flash(DWORD code) {
   if (code == 0) {
     SendMessageW(g_progress, PBM_SETPOS, 100, 0);
     set_status(L"Nạp xong. Mạch đã khởi động lại.");
-    log_text(L"\nXONG. Kết nối Wi-Fi \"BatteryEmulator\" (mật khẩu 123456789) rồi mở http://192.168.4.1\n");
+    log_text(L"\nXONG. Kết nối Wi-Fi \"battery-emulator-xxxx\" (mật khẩu 123456789) rồi mở http://192.168.4.1\n");
     MessageBoxW(g_wnd,
-                L"Nạp firmware thành công.\n\nKết nối điện thoại/máy tính vào Wi-Fi \"BatteryEmulator\" "
+                L"Nạp firmware thành công.\n\nKết nối điện thoại/máy tính vào Wi-Fi \"battery-emulator-xxxx\" "
                 L"(mật khẩu 123456789) rồi mở trình duyệt vào 192.168.4.1 để xem bảng điều khiển INSOLAR.",
                 L"INSOLAR", MB_ICONINFORMATION);
   } else {

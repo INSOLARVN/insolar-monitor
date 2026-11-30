@@ -1,0 +1,144 @@
+<!doctype html><html lang=vi><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Hướng dẫn bộ chuyển đổi pin INSOLAR BMS</title><style>
+body{margin:0;background:#f4f7fb;color:#0b2545;font:16px/1.6 "Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif}
+header{background:linear-gradient(115deg,#061a36,#0b2f66 55%,#1257c6);color:#fff;padding:18px 20px;font-weight:800;letter-spacing:.12em}
+main{max-width:820px;margin:0 auto;padding:8px 20px 48px}h1{font-size:26px;line-height:1.3}h2{font-size:20px;margin-top:32px;color:#0b2f66}
+table{border-collapse:collapse;width:100%;font-size:14px;background:#fff}td,th{border:1px solid #dde5ef;padding:8px;text-align:left;vertical-align:top}th{background:#e8f1fc}
+code{background:#e8eef6;padding:1px 5px;border-radius:4px;font-size:.9em}pre{background:#0b2545;color:#e8f1fc;padding:14px;border-radius:10px;overflow-x:auto}pre code{background:none;color:inherit}
+blockquote{margin:16px 0;padding:10px 16px;background:#fff6e0;border-left:4px solid #e0912a;border-radius:6px}a{color:#1257c6}
+</style></head><body><header>INSOLAR</header><main><h1>Pin VinFast (BMS zin) → biến tần hybrid HV — INSOLAR</h1>
+<p>Bản này là Battery-Emulator (mã nguồn mở, GPL-3.0) có thêm driver cho pin xe VinFast chạy BMS zin.
+Biến tần nhìn thấy pin như một pin lưu trữ HV bình thường. Chọn giao thức biến tần có sẵn của Battery-Emulator, ví dụ <strong>Pylontech HV</strong>, giống cách bản "TechboxCorp" đang làm.</p>
+<blockquote>
+<p><strong>Trạng thái:</strong> firmware đã build và đã chạy kiểm thử tự động (744 bài test, gồm 12 bài cho VinFast) trên log CAN giả lập.
+<strong>CHƯA thử với pin thật.</strong> Lần cắm đầu tiên phải làm theo mục 6, có người theo dõi, chưa nối HV ra biến tần.</p>
+</blockquote>
+<hr />
+<h2>1. Đã làm được gì</h2>
+<table>
+<thead>
+<tr>
+<th>Chức năng</th>
+<th>Cách làm</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Đọc BMS: áp, dòng, SOC/SOH/SOE, cell min/max, nhiệt độ, dòng và công suất cho phép sạc/xả, cách điện, trạng thái relay, cờ lỗi</td>
+<td>Giải mã khung CAN bus pin (500 kbit/s) theo ma trận CAN BEV của VinFast được công khai trên GitHub. Bản "TechboxCorp" hiển thị đúng các thông số này.</td>
+</tr>
+<tr>
+<td>Tự đóng contactor</td>
+<td>Thiết bị đóng vai VCU và gateway, gửi các khung 0x199 (xin bật HV), 0x219 (cho phép sạc), 0x085 (không va chạm), 0x217 và 0x502 (giữ BMS thức)</td>
+</tr>
+<tr>
+<td>Checksum byte 0 (không công khai)</td>
+<td><strong>Tự học</strong> từ khung BMS gửi ra (thử 10 thuật toán phổ biến). Nếu không khớp, công cụ Python dò mọi CRC8 rồi nhập tham số vào phần Cài đặt</td>
+</tr>
+<tr>
+<td>Nhận đủ các đời VF</td>
+<td>Tự đo <strong>số cell nối tiếp</strong> (áp pack ÷ áp cell trung bình) và <strong>hóa học</strong> (LFP hay NMC). Dung lượng kWh lấy từ chính BMS</td>
+</tr>
+<tr>
+<td>Điện áp từng cell</td>
+<td>Đọc qua UDS (0x693 → 0x613). Có chế độ <strong>quét DID</strong> để tìm, vì VinFast không công bố DID</td>
+</tr>
+<tr>
+<td>An toàn</td>
+<td>Khi BMS chưa báo HV ON thì công suất cho phép bằng 0. BMS báo lỗi mức ≥3 thì gỡ yêu cầu HV. Khi có thermal runaway, cầu chì đứt, rò cách điện, HVIL hở hoặc relay dính thì phát sự kiện lỗi</td>
+</tr>
+<tr>
+<td>Trang web</td>
+<td>Trang pin hiện bảng trạng thái BMS VinFast, cờ lỗi 0x225/0x455, kết quả quét DID</td>
+</tr>
+</tbody>
+</table>
+<h2>2. Phần cứng</h2>
+<ul>
+<li>Mạch chạy Battery-Emulator có <strong>2 cổng CAN</strong>: một cổng cho pin, một cổng cho biến tần. Có hai loại mạch có file firmware dựng sẵn:</li>
+<li><strong>LilyGo T-2CAN</strong> (ESP32-S3): file <code>firmware/lilygo_2CAN_330/</code> (khuyên dùng)</li>
+<li><strong>LilyGo T-CAN485</strong> (+ module MCP2515 cho CAN thứ hai): file <code>firmware/lilygo_330/</code></li>
+<li>Nguồn 12 V ổn định (acquy hoặc nguồn tổ ong 12 V có acquy đệm) cấp cho BMS và mạch.</li>
+<li>Biến tần hybrid <strong>HV</strong>. Kiểm tra dải điện áp pin của biến tần phải bao trùm dải của pack, ví dụ VF3 122S LFP là khoảng 340–445 V.</li>
+<li>Cầu chì DC, CB DC và cáp HV đúng tiết diện.</li>
+</ul>
+<h2>3. Đấu nối giắc hạ áp của pack</h2>
+<p>Cần tìm trên giắc LV của pack (sơ đồ đi dây xe hoặc đo thực tế) các chân sau:</p>
+<ol>
+<li><strong>KL30 +12 V</strong> và <strong>GND</strong>.</li>
+<li><strong>KL15 / wake (IGN)</strong>: cấp 12 V để đánh thức BMS. Trên trang web, dòng "IGN" phải hiện ON.</li>
+<li><strong>CAN-H / CAN-L của bus pin</strong>, nối vào cổng CAN "Battery" của mạch. Không dùng bus OBD hay PT.</li>
+<li><strong>HVIL</strong>: vòng khóa liên động HV phải được nối kín. Nếu dòng "HVIL" trên trang web khác 0 thì vòng đang hở.</li>
+</ol>
+<p>Tôi không có sơ đồ chân giắc của từng đời VF, nên phần này anh phải tự tìm hoặc đo. <strong>Tuyệt đối không mở vỏ pack.</strong></p>
+<p><strong>Tiếp địa:</strong> nối vỏ kim loại pack và vỏ biến tần xuống cọc tiếp địa chung. <strong>Không</strong> nối cực DC+ hoặc DC− của pin xuống đất (hệ pin thả nổi, nối đất là BMS báo lỗi cách điện). Mạch ESP32 chỉ cần chung GND với nguồn 12 V.</p>
+<h2>4. Nạp firmware</h2>
+<p><strong>Lần đầu (qua cáp USB, máy tính Windows):</strong>
+1. Vào INSOLAR Monitor › <strong>Gateway</strong> › bấm <strong>Tải phần mềm nạp firmware (Windows)</strong>, giải nén cả thư mục.
+2. Cắm mạch vào máy tính bằng cáp USB có dây dữ liệu.
+3. Mở <strong>INSOLAR-NapFirmware.exe</strong>, chọn cổng COM và loại mạch, bấm <strong>Nạp firmware</strong>.
+   Windows báo "Windows protected your PC" thì bấm <em>More info</em> › <em>Run anyway</em>.
+   Không thấy cổng COM: cài driver CH340/CH9102, hoặc giữ nút BOOT trên mạch khi cắm cáp.</p>
+<p><strong>Cập nhật về sau (qua Wi-Fi):</strong> tải <strong>firmware (cập nhật qua Wi-Fi)</strong> trên Monitor, mở trang của mạch › <strong>Cập nhật</strong> › chọn <code>firmware.bin</code> đúng loại mạch.</p>
+<h2>5. Cài đặt trên web (Wi-Fi "battery-emulator-xxxx", mật khẩu 123456789, mở 192.168.4.1)</h2>
+<ol>
+<li><strong>Battery:</strong> chọn <code>VinFast (VF3/5/6/7/8/9/e34) original BMS</code>.</li>
+<li><strong>Inverter protocol:</strong> chọn giao thức hợp với biến tần (Pylontech HV, BYD HVS…). Xem bảng tương thích trong wiki Battery-Emulator.</li>
+<li>Phần VinFast:</li>
+<li><em>BMS current positive = discharge</em>: để mặc định (tick).</li>
+<li><em>Act as VCU</em>: tick. Bỏ tick chỉ khi cắm nghe lén cạnh xe thật.</li>
+<li><em>Frame checksum</em>: để <strong>Learn from BMS (auto)</strong>.</li>
+<li><em>Battery chemistry</em>: để Autodetect, hoặc chọn LFP/NMC nếu đã biết chắc. Chọn tay thì luôn được ưu tiên.</li>
+</ol>
+<h2>6. Lần chạy đầu (chưa nối HV ra biến tần)</h2>
+<p>Mở trang <strong>Battery</strong> trên web và kiểm tra theo thứ tự:</p>
+<ol>
+<li><strong>Checksum</strong> phải hiện "da hoc". Nếu cứ "dang hoc" mãi thì xem mục 8.</li>
+<li><strong>Tu nhan dien</strong> phải hiện đúng số cell (VF3 = 122) và đúng hóa học.</li>
+<li><strong>Trang thai he thong</strong> phải là 1 ("san sang dong HV"). <strong>Muc loi</strong> phải là 0.</li>
+<li><strong>Co loi BMS (0x225)</strong> phải trống. Ý nghĩa ba cờ quan trọng nhất:</li>
+<li><code>ERR: HV state request from VCU (0x199)</code>: BMS không chấp nhận khung 0x199, thường do sai checksum.</li>
+<li><code>ERR: charge allowed from VCU (0x219)</code>: tương tự, với khung 0x219.</li>
+<li><code>ERR: crash state from ACM (0x085)</code>: tương tự, với khung 0x085.</li>
+<li>Bấm <strong>Close contactors</strong>. <strong>Relay</strong> phải chuyển sang "precharge" rồi "+ dong, - dong", và <strong>HV</strong> chuyển sang "HV ON".</li>
+<li>Chỉ khi mọi bước trên đều ổn mới nối HV ra biến tần.</li>
+</ol>
+<h2>7. Lấy điện áp từng cell</h2>
+<ol>
+<li>Trong phần Cài đặt, tick <strong>Scan BMS for DIDs at boot</strong>, lưu, rồi khởi động lại.</li>
+<li>Để chạy từ 20 phút đến 3 giờ. Trên trang Battery, các DID nào được đánh dấu "CO" ở cột "Giong dien ap cell?" sẽ được dùng ngay.</li>
+<li>Ghi các DID đó vào ô <strong>Cell voltage DIDs</strong>, ví dụ <code>D101,D102</code>, rồi bỏ tick quét và lưu lại.</li>
+</ol>
+<h2>7b. Xem pin trên INSOLAR Monitor</h2>
+<ol>
+<li>Trên Monitor: <strong>Gateway</strong> › <strong>+</strong> › Dòng thiết bị: <strong>"Bộ chuyển đổi pin INSOLAR BMS (pin xe VinFast…)"</strong> › đặt tên › <strong>Tạo gateway</strong>.
+   Monitor hiện 3 dòng: <strong>Máy chủ</strong>, <strong>Gateway ID</strong>, <strong>Khóa</strong> (khoá chỉ hiện một lần, chép lại ngay).</li>
+<li>Cho mạch vào Wi-Fi có internet: trang của mạch › <strong>Cài đặt</strong> › <em>Network config</em> › nhập tên và mật khẩu Wi-Fi.</li>
+<li>Trang của mạch › <strong>Cài đặt</strong> › <em>Integration settings</em>: bật <strong>INSOLAR Monitor</strong>, nhập Máy chủ, Gateway ID, Khóa › lưu › khởi động lại mạch.</li>
+<li>Trên bảng tổng quan của mạch, góc trên hiện <strong>"Đã gửi lên INSOLAR Monitor"</strong> là xong. Báo "lỗi 401" là sai ID/khoá; "không kết nối được" là Wi-Fi chưa có internet.</li>
+<li>Trên Monitor, trạm mới hiện SOC, SOH, điện áp, công suất sạc/xả, từng cell, trạng thái BMS; cập nhật 10 giây/lần.</li>
+</ol>
+<h2>8. Khi có vấn đề: ghi log CAN và dùng công cụ</h2>
+<p>Bật CAN logger của Battery-Emulator (ghi ra USB hoặc thẻ SD), cho chạy khoảng 30 giây, rồi dùng công cụ:</p>
+<pre><code>python3 vinfast_can_tool.py summary   log.txt   # ID nào có, chu kỳ, có phải VinFast không
+python3 vinfast_can_tool.py checksum  log.txt   # tìm thuật toán checksum, in ra giá trị cài đặt
+python3 vinfast_can_tool.py decode    log.txt --csv bms.csv
+python3 vinfast_can_tool.py uds       log.txt   # DID nào trả lời, DID nào là điện áp cell
+python3 vinfast_can_tool.py correlate log.txt --target 176:23:16   # tìm tín hiệu nếu pack dùng ma trận khác
+python3 vinfast_can_tool.py selftest
+</code></pre>
+<p>Nếu <code>checksum</code> in ra "CRC8 tu dat", đặt <em>Frame checksum</em> = <code>CRC8 tu dat</code> và nhập giá trị hex nó in ra vào ô <em>Custom CRC8 parameters</em>.</p>
+<p>Gửi tôi file log là tôi đọc và chỉnh driver được.</p>
+<h2>9. Giới hạn đã biết</h2>
+<ul>
+<li>Ma trận CAN được lấy từ VF8/VF9. Đời VF3 khớp theo ảnh màn hình của TechboxCorp, nhưng chưa được kiểm chứng bằng log thật.</li>
+<li>Chưa rõ BMS có cần thêm khung nào khác để đóng HV hay không, ví dụ trạng thái khóa điện BCM 0x112. Các cờ lỗi trên trang web sẽ cho biết.</li>
+<li>Mỗi lần chỉ hỗ trợ 1 pack, chưa ghép song song 2–3 pack.</li>
+<li>Nếu BMS chỉ cho đọc DID điện áp cell trong phiên mở rộng (extended session) thì phải bổ sung thêm code.</li>
+</ul>
+<h2>10. File thay đổi so với Battery-Emulator gốc (commit 11c2e7c)</h2>
+<ul>
+<li>Mới: <code>Software/src/battery/VINFAST-BATTERY.{h,cpp}</code>, <code>VINFAST-CAN-UTILS.h</code>, <code>test/battery/VinFastBatteryTest.cpp</code>, <code>tools/vinfast/*</code></li>
+<li>Sửa: <code>Battery.h</code>, <code>BATTERIES.cpp</code>, <code>comm_nvm.cpp</code>, <code>settings_html.cpp</code>, <code>webserver.cpp</code>, <code>test/CMakeLists.txt</code></li>
+<li>Bản vá: <code>insolar-bms.patch</code> (xem README.md cùng thư mục)</li>
+</ul></main></body></html>

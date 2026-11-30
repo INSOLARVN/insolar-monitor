@@ -40,15 +40,20 @@ Cần tìm trên giắc LV của pack (sơ đồ đi dây xe hoặc đo thực t
 
 Tôi không có sơ đồ chân giắc của từng đời VF, nên phần này anh phải tự tìm hoặc đo. **Tuyệt đối không mở vỏ pack.**
 
+**Tiếp địa:** nối vỏ kim loại pack và vỏ biến tần xuống cọc tiếp địa chung. **Không** nối cực DC+ hoặc DC− của pin xuống đất (hệ pin thả nổi, nối đất là BMS báo lỗi cách điện). Mạch ESP32 chỉ cần chung GND với nguồn 12 V.
+
 ## 4. Nạp firmware
 
-- **Lần đầu (qua USB):** dùng file `*.factory.bin` với esptool:
-  `esptool.py --chip esp32s3 write_flash 0x0 firmware.factory.bin`
-  Với T-CAN485 thì thay `--chip esp32`.
-- **Mạch đã chạy Battery-Emulator:** vào web → OTA → nạp `firmware.bin`.
-- **Tự build:** `pip install platformio` rồi chạy `pio run -e lilygo_2CAN_330` trong thư mục source.
+**Lần đầu (qua cáp USB, máy tính Windows):**
+1. Vào INSOLAR Monitor › **Gateway** › bấm **Tải phần mềm nạp firmware (Windows)**, giải nén cả thư mục.
+2. Cắm mạch vào máy tính bằng cáp USB có dây dữ liệu.
+3. Mở **INSOLAR-NapFirmware.exe**, chọn cổng COM và loại mạch, bấm **Nạp firmware**.
+   Windows báo "Windows protected your PC" thì bấm *More info* › *Run anyway*.
+   Không thấy cổng COM: cài driver CH340/CH9102, hoặc giữ nút BOOT trên mạch khi cắm cáp.
 
-## 5. Cài đặt trên web (Wi-Fi "Battery-Emulator", mật khẩu 123456789)
+**Cập nhật về sau (qua Wi-Fi):** tải **firmware (cập nhật qua Wi-Fi)** trên Monitor, mở trang của mạch › **Cập nhật** › chọn `firmware.bin` đúng loại mạch.
+
+## 5. Cài đặt trên web (Wi-Fi "battery-emulator-xxxx", mật khẩu 123456789, mở 192.168.4.1)
 
 1. **Battery:** chọn `VinFast (VF3/5/6/7/8/9/e34) original BMS`.
 2. **Inverter protocol:** chọn giao thức hợp với biến tần (Pylontech HV, BYD HVS…). Xem bảng tương thích trong wiki Battery-Emulator.
@@ -78,6 +83,15 @@ Mở trang **Battery** trên web và kiểm tra theo thứ tự:
 2. Để chạy từ 20 phút đến 3 giờ. Trên trang Battery, các DID nào được đánh dấu "CO" ở cột "Giong dien ap cell?" sẽ được dùng ngay.
 3. Ghi các DID đó vào ô **Cell voltage DIDs**, ví dụ `D101,D102`, rồi bỏ tick quét và lưu lại.
 
+## 7b. Xem pin trên INSOLAR Monitor
+
+1. Trên Monitor: **Gateway** › **+** › Dòng thiết bị: **"Bộ chuyển đổi pin INSOLAR BMS (pin xe VinFast…)"** › đặt tên › **Tạo gateway**.
+   Monitor hiện 3 dòng: **Máy chủ**, **Gateway ID**, **Khóa** (khoá chỉ hiện một lần, chép lại ngay).
+2. Cho mạch vào Wi-Fi có internet: trang của mạch › **Cài đặt** › *Network config* › nhập tên và mật khẩu Wi-Fi.
+3. Trang của mạch › **Cài đặt** › *Integration settings*: bật **INSOLAR Monitor**, nhập Máy chủ, Gateway ID, Khóa › lưu › khởi động lại mạch.
+4. Trên bảng tổng quan của mạch, góc trên hiện **"Đã gửi lên INSOLAR Monitor"** là xong. Báo "lỗi 401" là sai ID/khoá; "không kết nối được" là Wi-Fi chưa có internet.
+5. Trên Monitor, trạm mới hiện SOC, SOH, điện áp, công suất sạc/xả, từng cell, trạng thái BMS; cập nhật 10 giây/lần.
+
 ## 8. Khi có vấn đề: ghi log CAN và dùng công cụ
 
 Bật CAN logger của Battery-Emulator (ghi ra USB hoặc thẻ SD), cho chạy khoảng 30 giây, rồi dùng công cụ:
@@ -106,4 +120,4 @@ Gửi tôi file log là tôi đọc và chỉnh driver được.
 
 - Mới: `Software/src/battery/VINFAST-BATTERY.{h,cpp}`, `VINFAST-CAN-UTILS.h`, `test/battery/VinFastBatteryTest.cpp`, `tools/vinfast/*`
 - Sửa: `Battery.h`, `BATTERIES.cpp`, `comm_nvm.cpp`, `settings_html.cpp`, `webserver.cpp`, `test/CMakeLists.txt`
-- Bản vá riêng: `vinfast.patch` (áp vào bản gốc bằng `git apply vinfast.patch`)
+- Bản vá: `insolar-bms.patch` (xem README.md cùng thư mục)
