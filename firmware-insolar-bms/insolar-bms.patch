@@ -1,0 +1,3630 @@
+From a7ee003d15dba779b14257860d97043d179e6913 Mon Sep 17 00:00:00 2001
+From: INSOLAR <dev@insolar.vn>
+Date: Mon, 30 Nov 2026 00:57:37 +0700
+Subject: [PATCH 1/4] Add VinFast original-BMS battery integration
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018GMiH4SSK4qzd8GSFF3ZXS
+---
+ Software/src/battery/BATTERIES.cpp            |   8 +
+ Software/src/battery/Battery.h                |   1 +
+ Software/src/battery/VINFAST-BATTERY.cpp      | 958 ++++++++++++++++++
+ Software/src/battery/VINFAST-BATTERY.h        | 232 +++++
+ Software/src/battery/VINFAST-CAN-UTILS.h      | 195 ++++
+ Software/src/communication/nvm/comm_nvm.cpp   |  10 +
+ .../src/devboard/webserver/settings_html.cpp  |  62 ++
+ Software/src/devboard/webserver/webserver.cpp |  10 +-
+ test/CMakeLists.txt                           |   1 +
+ test/battery/VinFastBatteryTest.cpp           | 265 +++++
+ tools/vinfast/.gitignore                      |   1 +
+ tools/vinfast/README_VI.md                    | 109 ++
+ tools/vinfast/vinfast_can_tool.py             | 662 ++++++++++++
+ 13 files changed, 2509 insertions(+), 5 deletions(-)
+ create mode 100644 Software/src/battery/VINFAST-BATTERY.cpp
+ create mode 100644 Software/src/battery/VINFAST-BATTERY.h
+ create mode 100644 Software/src/battery/VINFAST-CAN-UTILS.h
+ create mode 100644 test/battery/VinFastBatteryTest.cpp
+ create mode 100644 tools/vinfast/.gitignore
+ create mode 100644 tools/vinfast/README_VI.md
+ create mode 100644 tools/vinfast/vinfast_can_tool.py
+
+diff --git a/Software/src/battery/BATTERIES.cpp b/Software/src/battery/BATTERIES.cpp
+index a249c87..4d59621 100644
+--- a/Software/src/battery/BATTERIES.cpp
++++ b/Software/src/battery/BATTERIES.cpp
+@@ -63,6 +63,7 @@
+ #include "TEST-FAKE-BATTERY.h"
+ #include "THINK-BATTERY.h"
+ #include "THUNDERSTRUCK-BMS.h"
++#include "VINFAST-BATTERY.h"
+ #include "VOLVO-SPA-BATTERY.h"
+ #include "VOLVO-SPA-HYBRID-BATTERY.h"
+ 
+@@ -133,6 +134,8 @@ const char* name_for_battery_type(BatteryType type) {
+       return EnnoidBms::Name;
+     case BatteryType::FiskerOcean:
+       return FiskerOceanBattery::Name;
++    case BatteryType::VinFast:
++      return VinFastBattery::Name;
+     case BatteryType::FordMachE:
+       return FordMachEBattery::Name;
+     case BatteryType::Foxess:
+@@ -306,6 +309,8 @@ Battery* create_battery(BatteryType type) {
+       return new EnnoidBms();
+     case BatteryType::FiskerOcean:
+       return new FiskerOceanBattery();
++    case BatteryType::VinFast:
++      return new VinFastBattery();
+     case BatteryType::FordMachE:
+       return new FordMachEBattery();
+     case BatteryType::Foxess:
+@@ -456,6 +461,7 @@ bool battery_supports_triple(BatteryType type) {
+ // so the settings page stops offering a capacity the driver will overwrite.
+ bool battery_detects_capacity(BatteryType type) {
+   switch (type) {
++    case BatteryType::VinFast:
+     case BatteryType::Akasol:
+     case BatteryType::BmwI3:
+     case BatteryType::BmwIX:
+@@ -526,6 +532,8 @@ bool battery_supports_chemistry_selection(BatteryType type) {
+     case BatteryType::SimpBms:
+     case BatteryType::TestFake:
+     case BatteryType::ThunderstruckBMS:
++    // Detected from the cell voltages, a choice here overrides the detection
++    case BatteryType::VinFast:
+       return true;
+     default:
+       return false;
+diff --git a/Software/src/battery/Battery.h b/Software/src/battery/Battery.h
+index cba5992..4b66044 100644
+--- a/Software/src/battery/Battery.h
++++ b/Software/src/battery/Battery.h
+@@ -66,6 +66,7 @@ enum class BatteryType {
+   BYDBatteryBoxPremium = 59,
+   StellantisEcmpV2 = 60,
+   FiskerOcean = 61,
++  VinFast = 62,
+   Highest
+ };
+ 
+diff --git a/Software/src/battery/VINFAST-BATTERY.cpp b/Software/src/battery/VINFAST-BATTERY.cpp
+new file mode 100644
+index 0000000..11e9ec6
+--- /dev/null
++++ b/Software/src/battery/VINFAST-BATTERY.cpp
+@@ -0,0 +1,958 @@
++#include "VINFAST-BATTERY.h"
++#include <cstring>
++#include "../datalayer/datalayer.h"
++#include "../devboard/utils/events.h"
++#include "../devboard/utils/logging.h"
++
++using VinFastCan::Checksum;
++using VinFastCan::get_be;
++using VinFastCan::set_be;
++
++/* VinFast high voltage battery, original BMS.
++
++Bus: 500 kbit/s, 11-bit IDs, all signals big-endian (Motorola). Cyclic frames
++carry CHECKSUM in byte 0 and a ROLLING COUNTER 0..14 in byte 1 bits 3..0.
++
++BMS -> us (cycle time)
++  0x125  20ms  allowed discharge current / peak                 0.1 A
++  0x126  20ms  allowed charge current / peak                    0.1 A
++  0x174  20ms  pack current, 0.1 A, offset -3276.8 A
++  0x176  50ms  pack voltage / link voltage                      0.1 V
++  0x177  50ms  bus voltage / fuse voltage                       0.1 V
++  0x205  20ms  min/max cell voltage (13 bit, 1 mV) + cell numbers
++  0x206  20ms  max-min cell difference                          1 mV
++  0x209  20ms  allowed discharge/charge power (0.1 kW) and peak (0.2 kW)
++  0x214  50ms  display SOC                                      0.1 %
++  0x215  50ms  status: HV on/off, error level, SOC, SOH, SOE, system state
++  0x216  50ms  charge request: voltage, current, remaining time
++  0x225 100ms  fault monitor bits
++  0x245  20ms  min/max cell temperature, pack temperature       offset -40
++  0x249 100ms  coolant in/out, BDU temperatures                 offset -40
++  0x305 100ms  insulation resistance                            kOhm
++  0x330 100ms  contactor aging
++  0x332 100ms  nominal pack energy                              0.1 kWh
++  0x333   1s   BMS software version
++  0x375  50ms  relay states (main +, precharge, total -)
++  0x455 100ms  error levels
++  0x493   1s   warnings (thermal runaway, ...)
++  0x513 640ms  network management
++  0x613        UDS responses
++
++us -> BMS (replaces VCU / gateway)
++  0x085  20ms  ACM crash info: no crash
++  0x199  50ms  VCU_Sts1: HV on/off request (1 = allow)
++  0x217 100ms  VCU_BMS_Information: insulation monitoring on
++  0x219  20ms  VCU_PTControl: charging allowed
++  0x502 640ms  gateway network management (keeps the BMS awake)
++  0x693        UDS requests
++*/
++
++bool user_selected_vinfast_invert_current = true;
++bool user_selected_vinfast_vcu_emulation = true;
++bool user_selected_vinfast_did_scan = false;
++uint8_t user_selected_vinfast_checksum = 0;
++uint32_t user_selected_vinfast_crc_params = 0;
++String user_selected_vinfast_cell_dids = "";
++
++namespace {
++
++constexpr uint16_t LFP_MAX_CELL_MV = 3650;
++constexpr uint16_t LFP_MIN_CELL_MV = 2800;
++constexpr uint16_t NMC_MAX_CELL_MV = 4200;
++constexpr uint16_t NMC_MIN_CELL_MV = 3000;
++// LFP never rests above this, so a higher cell proves the pack is NMC/NCA.
++constexpr uint16_t NMC_PROOF_CELL_MV = 3750;
++constexpr uint16_t MAX_CELL_DEVIATION_MV = 300;
++constexpr uint8_t CELL_COUNT_VOTES_NEEDED = 20;
++constexpr uint16_t CHECKSUM_FRAMES_TO_DECIDE = 60;
++constexpr uint32_t BMS_SILENT_MS = 2000;
++
++bool is_protected_bms_frame(uint16_t id) {
++  switch (id) {
++    case VinFastBattery::ID_ALLOW_DISCHG:
++    case VinFastBattery::ID_ALLOW_CHG:
++    case VinFastBattery::ID_CUR_MEAS:
++    case VinFastBattery::ID_HV_MEAS1:
++    case VinFastBattery::ID_HV_MEAS2:
++    case VinFastBattery::ID_VOL_MEAS1:
++    case VinFastBattery::ID_VOL_MEAS2:
++    case VinFastBattery::ID_POWER_CONT:
++    case VinFastBattery::ID_STS_214:
++    case VinFastBattery::ID_STS:
++    case VinFastBattery::ID_CHG_PARAM:
++    case VinFastBattery::ID_FAULT_MGR:
++    case VinFastBattery::ID_CELL_TEMP:
++    case VinFastBattery::ID_COOLANT:
++    case VinFastBattery::ID_INSULATION:
++    case VinFastBattery::ID_HIST:
++    case VinFastBattery::ID_PACK_INFO:
++    case VinFastBattery::ID_RELAY:
++    case VinFastBattery::ID_ERROR:
++    case VinFastBattery::ID_WARN:
++      return true;
++    default:
++      return false;
++  }
++}
++
++uint64_t frame_bits(const CAN_frame& f) {
++  uint64_t v = 0;
++  for (uint8_t i = 0; i < 8; i++) {
++    v |= (uint64_t)f.data.u8[i] << (8 * i);  // bit k = byte k/8, bit k%8 (DBC numbering)
++  }
++  return v;
++}
++
++// Fault monitor flags in 0x225, indexed by DBC start bit.
++struct BitName {
++  uint8_t bit;
++  const char* name;
++};
++const BitName FAULT_MGR_NAMES[] = {
++    {12, "CAN com stable mon active"},
++    {13, "ERR: HV state request from VCU (0x199)"},
++    {14, "ERR: charge allowed from VCU (0x219)"},
++    {15, "ERR: crash state from ACM (0x085)"},
++    {16, "ERR: CAN communication loss"},
++    {17, "ERR: contactor SOPC"},
++    {18, "Invalid contactor HS current feedback"},
++    {19, "Invalid contactor LS voltage feedback"},
++    {20, "ERR: cell temp difference max"},
++    {21, "ERR: cell temp max"},
++    {22, "ERR: cell temp min"},
++    {23, "ERR: thermal runaway prediction"},
++    {24, "ERR: cell voltage difference max"},
++    {25, "ERR: cell voltage max"},
++    {26, "ERR: cell voltage min"},
++    {27, "ERR: cell over-voltage protection (NV)"},
++    {28, "ERR: cell under-voltage protection (NV)"},
++    {29, "ERR: pack voltage plausibility"},
++    {30, "HVIL ready"},
++    {31, "ERR: welded negative contactor (NV)"},
++    {32, "ERR: welded positive contactor (NV)"},
++    {33, "ERR: welded precharge contactor (NV)"},
++    {34, "ERR: HVIL"},
++    {35, "ERR: HVIL short"},
++    {36, "ERR: pack insulation (NV)"},
++    {37, "ERR: vehicle crash (NV)"},
++    {38, "ERR: vehicle insulation (NV)"},
++    {39, "ERR: memory storage (NV)"},
++    {40, "ERR: KL30 voltage max"},
++    {41, "ERR: KL30 voltage min"},
++    {42, "ERR: contactor driver"},
++    {43, "ERR: actual voltage plausibility"},
++    {44, "Module controller status active"},
++    {45, "ERR: daisy chain single fault"},
++    {46, "ERR: daisy chain latent fault"},
++    {47, "ERR: module cell sensor config"},
++    {48, "ERR: module controller com"},
++    {49, "ERR: temperature sensor electrical"},
++    {50, "WARN: temperature sensor electrical"},
++    {51, "Current sensor ready"},
++    {52, "ERR: pack energy flow max limit"},
++    {53, "ERR: pack charge/discharge current max limit"},
++    {54, "ERR: current sensor plausibility"},
++    {55, "ERR: current sensor 1 external"},
++    {56, "Invalid current sensor 1"},
++    {57, "Invalid current sensor 2"},
++    {58, "ERR: SOPC level 3"},
++};
++
++// 2-bit levels in 0x455, indexed by DBC start bit.
++const BitName BMS_ERROR_NAMES[] = {
++    {17, "Cell low voltage"}, {19, "HVIL"},           {21, "Pack insulation"},   {23, "Cell voltage diff"},
++    {25, "Probe temp diff"},  {27, "Pack high volt"}, {29, "Pack low volt"},     {31, "Cell high volt"},
++    {33, "Probe high temp"},  {35, "Fuse"},           {37, "Pack over current"}, {39, "Probe low temp"},
++};
++
++const char* sys_sts_text(uint8_t v) {
++  switch (v) {
++    case 0:
++      return "Khoi dong / tu kiem tra";
++    case 1:
++      return "Tu kiem tra OK, san sang dong HV";
++    case 2:
++      return "Da dong HV thanh cong";
++    case 3:
++      return "Da ngat HV";
++    case 4:
++      return "Dang ngat HV";
++    case 5:
++      return "Ngat nguon xong";
++    case 6:
++      return "BCU ngu";
++    case 7:
++      return "LOI - khong hoat dong duoc";
++    default:
++      return "Khong hop le";
++  }
++}
++
++const char* hv_onoff_text(uint8_t v) {
++  switch (v) {
++    case 0:
++      return "HV OFF";
++    case 1:
++      return "Precharge";
++    case 2:
++      return "HV ON";
++    default:
++      return "Dong HV that bai";
++  }
++}
++
++const char* err_lev_text(uint8_t v) {
++  switch (v) {
++    case 0:
++      return "Khong loi";
++    case 1:
++      return "Canh bao";
++    case 2:
++      return "Limp home (giam cong suat)";
++    case 3:
++      return "Ngat nguon ngay";
++    case 4:
++      return "Ngat nguon co tre";
++    case 5:
++      return "Ngat khan cap";
++    case 6:
++      return "Loi, can tat/mo lai";
++    default:
++      return "Pin bi khoa";
++  }
++}
++
++const char* relay_text(uint8_t v) {
++  switch (v) {
++    case 1:
++      return "mo";
++    case 2:
++      return "dong";
++    case 3:
++      return "DINH (dong)";
++    case 4:
++      return "KET (mo)";
++    default:
++      return "-";
++  }
++}
++
++// Formats a value in tenths as "12.3" (the firmware printf has no %f support).
++String t1(int32_t tenths) {
++  char b[16];
++  const char* sign = tenths < 0 ? "-" : "";
++  const int32_t a = tenths < 0 ? -tenths : tenths;
++  snprintf(b, sizeof(b), "%s%ld.%ld", sign, (long)(a / 10), (long)(a % 10));
++  return String(b);
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------- receive
++
++void VinFastBattery::learn_checksum(const CAN_frame& frame) {
++  if (learned != Checksum::Unknown || frame.DLC != 8) {
++    return;
++  }
++  checksum_frames_seen++;
++  for (uint8_t a = 1; a < (uint8_t)Checksum::Count; a++) {
++    if (a == (uint8_t)Checksum::CustomCrc8 && user_selected_vinfast_crc_params == 0) {
++      continue;
++    }
++    if (VinFastCan::compute_checksum((Checksum)a, frame.ID, frame.data.u8, 8, user_selected_vinfast_crc_params) ==
++        frame.data.u8[0]) {
++      checksum_matches[a]++;
++    }
++  }
++  if (checksum_frames_seen >= CHECKSUM_FRAMES_TO_DECIDE) {
++    for (uint8_t a = 1; a < (uint8_t)Checksum::Count; a++) {
++      if (checksum_matches[a] == checksum_frames_seen) {
++        learned = (Checksum)a;
++        logging.printf("VinFast: checksum learned: %s\n", VinFastCan::checksum_name(learned));
++        return;
++      }
++    }
++    // Nothing matched every frame: start over (a few frames may be sent without protection).
++    checksum_frames_seen = 0;
++    memset(checksum_matches, 0, sizeof(checksum_matches));
++  }
++}
++
++Checksum VinFastBattery::active_checksum() const {
++  if (user_selected_vinfast_checksum > 0 && user_selected_vinfast_checksum < (uint8_t)Checksum::Count) {
++    return (Checksum)user_selected_vinfast_checksum;
++  }
++  return learned;
++}
++
++void VinFastBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
++  if (rx_frame.ID == ID_DIAG_RESP || rx_frame.ID == ID_DIAG_REQ) {
++    handle_incoming_uds_can_frame(rx_frame);
++    if (rx_frame.ID == ID_DIAG_RESP) {
++      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
++    }
++    return;
++  }
++
++  if (is_protected_bms_frame(rx_frame.ID)) {
++    learn_checksum(rx_frame);
++  }
++
++  const uint8_t* d = rx_frame.data.u8;
++  switch (rx_frame.ID) {
++    case ID_ALLOW_DISCHG:
++      allow_dischg_dA = get_be(d, 23, 16);
++      allow_dischg_peak_dA = get_be(d, 39, 16);
++      break;
++    case ID_ALLOW_CHG:
++      allow_chg_dA = get_be(d, 23, 16);
++      allow_chg_peak_dA = get_be(d, 39, 16);
++      break;
++    case ID_CUR_MEAS:
++      pack_current_dA_raw = (int32_t)get_be(d, 23, 16) - 32768;
++      break;
++    case ID_HV_MEAS1:
++      pack_voltage_dV = get_be(d, 23, 16);
++      link_voltage_dV = get_be(d, 39, 16);
++      break;
++    case ID_HV_MEAS2:
++      bus_voltage_dV = get_be(d, 23, 16);
++      fuse_voltage_dV = get_be(d, 39, 16);
++      break;
++    case ID_VOL_MEAS1:
++      cell_num_min = get_be(d, 23, 8);
++      cell_num_max = get_be(d, 31, 8);
++      cell_min_mV = get_be(d, 36, 13);
++      cell_max_mV = get_be(d, 52, 13);
++      break;
++    case ID_VOL_MEAS2:
++      cell_diff_mV = get_be(d, 20, 13);
++      break;
++    case ID_POWER_CONT:
++      max_dischg_power_hW = get_be(d, 23, 12);
++      max_chg_power_hW = get_be(d, 27, 12);
++      max_dischg_peak_power_2hW = get_be(d, 47, 12);
++      max_chg_peak_power_2hW = get_be(d, 51, 12);
++      break;
++    case ID_STS_214:
++      display_soc_dpct = get_be(d, 21, 10);
++      break;
++    case ID_STS:
++      balance_err = get_be(d, 12, 1) == 0;  // 0 = error, 1 = normal
++      balancing = get_be(d, 13, 1);
++      ign_on = get_be(d, 14, 1);
++      hw_crash = get_be(d, 15, 1);
++      hvil_sts = get_be(d, 17, 2);
++      hv_on_off_sts = get_be(d, 19, 2);
++      err_level = get_be(d, 23, 4);
++      actual_soc_dpct = get_be(d, 25, 10);
++      sys_sts = get_be(d, 29, 4);
++      isu_sts = get_be(d, 31, 2);
++      soh_half_pct = get_be(d, 47, 8);
++      soe_half_pct = get_be(d, 55, 8);
++      hv_sts = get_be(d, 63, 8);
++      last_bms_frame_ms = millis();
++      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
++      break;
++    case ID_CHG_PARAM:
++      remain_charge_min = get_be(d, 21, 14);
++      chg_voltage_req_dV = get_be(d, 37, 14);
++      chg_current_req_dA = get_be(d, 55, 16);
++      break;
++    case ID_FAULT_MGR:
++      fault_mgr_bits = frame_bits(rx_frame);
++      break;
++    case ID_CELL_TEMP:
++      probe_max = get_be(d, 21, 6);
++      cell_temp_min_C = (int16_t)get_be(d, 31, 8) - 40;
++      probe_min = get_be(d, 37, 6);
++      pack_temp_C = (int16_t)get_be(d, 47, 8) - 40;
++      cell_temp_max_C = (int16_t)get_be(d, 55, 8) - 40;
++      break;
++    case ID_COOLANT:
++      coolant_in_C = (int16_t)get_be(d, 23, 8) - 40;
++      coolant_out_C = (int16_t)get_be(d, 31, 8) - 40;
++      bdu1_C = (int16_t)get_be(d, 39, 8) - 40;
++      bdu2_C = (int16_t)get_be(d, 47, 8) - 40;
++      break;
++    case ID_INSULATION:
++      insulation_monitoring = get_be(d, 15, 1);
++      insulation_kOhm = get_be(d, 23, 16);
++      insulation_valid = true;
++      break;
++    case ID_HIST:
++      contactor_aging_pct = get_be(d, 23, 8);
++      break;
++    case ID_PACK_INFO:
++      pack_capacity_hWh = get_be(d, 23, 16);
++      break;
++    case ID_ECU_INFO:
++      sw_type = get_be(d, 7, 8);
++      sw_phase = get_be(d, 15, 8);
++      sw_version = get_be(d, 47, 8);
++      break;
++    case ID_RELAY:
++      relay_err_bits = (get_be(d, 12, 1) << 0) | (get_be(d, 13, 1) << 1) | (get_be(d, 14, 1) << 2);
++      relay_main_pos = get_be(d, 18, 3);
++      relay_prechg = get_be(d, 21, 3);
++      relay_total_neg = get_be(d, 26, 3);
++      break;
++    case ID_ERROR:
++      bms_error_raw = frame_bits(rx_frame);
++      fuse_blown = get_be(d, 35, 2) == 1;
++      break;
++    case ID_WARN:
++      thermal_runaway = get_be(d, 14, 1);
++      warn_byte1 = d[1];
++      warn_byte2 = d[2];
++      break;
++    case ID_BMS_NM:
++      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
++      break;
++    default:
++      break;
++  }
++}
++
++// ---------------------------------------------------------------- detection
++
++void VinFastBattery::detect_pack() {
++  // Chemistry: an explicit user choice wins, otherwise LFP until a cell proves NMC.
++  // Starting out as LFP is the safe direction: an NMC pack is then only undercharged.
++  const battery_chemistry_enum chosen = user_chemistry;
++  if (chosen == battery_chemistry_enum::NMC || chosen == battery_chemistry_enum::NCA) {
++    chemistry_is_nmc = true;
++  } else if (chosen == battery_chemistry_enum::LFP) {
++    chemistry_is_nmc = false;
++  } else if (cell_max_mV >= NMC_PROOF_CELL_MV && cell_max_mV < 4500) {
++    chemistry_is_nmc = true;
++  }
++
++  // Cells in series: pack voltage / mean cell voltage, accepted once stable.
++  if (cell_count == 0 && pack_voltage_dV > 500 && cell_min_mV > 2000 && cell_max_mV > 2000 && cell_max_mV < 4500 &&
++      cell_diff_mV < 200 && pack_current_dA_raw > -50 && pack_current_dA_raw < 50) {
++    const uint32_t mean_mV = (cell_min_mV + cell_max_mV) / 2;
++    const uint32_t estimate = ((uint32_t)pack_voltage_dV * 100 + mean_mV / 2) / mean_mV;
++    const uint16_t lower_bound = cell_num_min > cell_num_max ? cell_num_min : cell_num_max;
++    if (estimate >= 20 && estimate <= MAX_AMOUNT_CELLS && estimate >= lower_bound) {
++      if (estimate == cell_count_candidate) {
++        if (++cell_count_votes >= CELL_COUNT_VOTES_NEEDED) {
++          cell_count = estimate;
++          logging.printf("VinFast: %u cells in series detected\n", cell_count);
++        }
++      } else {
++        cell_count_candidate = estimate;
++        cell_count_votes = 0;
++      }
++    }
++  }
++}
++
++// ---------------------------------------------------------------- update
++
++void VinFastBattery::update_values() {
++  detect_pack();
++
++  const uint16_t cells = cell_count;
++  const uint16_t max_cell = chemistry_is_nmc ? NMC_MAX_CELL_MV : LFP_MAX_CELL_MV;
++  const uint16_t min_cell = chemistry_is_nmc ? NMC_MIN_CELL_MV : LFP_MIN_CELL_MV;
++
++  datalayer_battery->info.max_cell_voltage_mV = max_cell;
++  datalayer_battery->info.min_cell_voltage_mV = min_cell;
++  datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
++  datalayer_battery->info.chemistry = chemistry_is_nmc ? battery_chemistry_enum::NMC : battery_chemistry_enum::LFP;
++  if (cells > 0) {
++    datalayer_battery->info.number_of_cells = cells;
++    datalayer_battery->info.max_design_voltage_dV = (uint32_t)cells * max_cell / 100;
++    datalayer_battery->info.min_design_voltage_dV = (uint32_t)cells * min_cell / 100;
++  }
++
++  if (pack_capacity_hWh > 0) {
++    datalayer_battery->info.total_capacity_Wh = (uint32_t)pack_capacity_hWh * 100;
++  }
++
++  datalayer_battery->status.voltage_dV = pack_voltage_dV;
++  // Battery Emulator: positive current = charging. VinFast BMS: positive = discharging (default).
++  int32_t current_dA = user_selected_vinfast_invert_current ? -pack_current_dA_raw : pack_current_dA_raw;
++  if (current_dA > 32767)
++    current_dA = 32767;
++  if (current_dA < -32767)
++    current_dA = -32767;
++  datalayer_battery->status.current_dA = (int16_t)current_dA;
++
++  datalayer_battery->status.real_soc = actual_soc_dpct * 10;  // 0.1 % -> 0.01 %
++  datalayer_battery->status.soh_pptt = soh_half_pct * 50;     // 0.5 % -> 0.01 %
++  datalayer_battery->status.remaining_capacity_Wh =
++      (uint32_t)((uint64_t)datalayer_battery->info.total_capacity_Wh * datalayer_battery->status.real_soc / 10000);
++
++  if (cell_min_mV > 0 && cell_max_mV > 0) {
++    datalayer_battery->status.cell_min_voltage_mV = cell_min_mV;
++    datalayer_battery->status.cell_max_voltage_mV = cell_max_mV;
++  }
++  datalayer_battery->status.temperature_min_dC = cell_temp_min_C * 10;
++  datalayer_battery->status.temperature_max_dC = cell_temp_max_C * 10;
++
++  // Power limits: the lower of current limit x voltage and the power limit, and
++  // nothing at all unless the BMS reports HV on (contactors closed).
++  uint32_t chg_W = (uint32_t)allow_chg_dA * pack_voltage_dV / 100;
++  uint32_t dchg_W = (uint32_t)allow_dischg_dA * pack_voltage_dV / 100;
++  if (max_chg_power_hW > 0)
++    chg_W = min(chg_W, (uint32_t)max_chg_power_hW * 100);
++  if (max_dischg_power_hW > 0)
++    dchg_W = min(dchg_W, (uint32_t)max_dischg_power_hW * 100);
++  const bool hv_on = (hv_on_off_sts == 2);
++  datalayer_battery->status.max_charge_power_W = hv_on ? chg_W : 0;
++  datalayer_battery->status.max_discharge_power_W = hv_on ? dchg_W : 0;
++
++  if (insulation_valid) {
++    datalayer_battery->status.insulation_resistance_kOhm = insulation_kOhm;
++    datalayer_battery->status.insulation_resistance_available = true;
++  }
++
++  // Cell voltages from UDS if available, otherwise only min/max.
++  if (!uds_cells_valid && cells > 0 && cells <= MAX_AMOUNT_CELLS) {
++    for (uint16_t i = 0; i < cells; i++) {
++      datalayer_battery->status.cell_voltages_mV[i] = 0;
++    }
++    if (cell_num_min > 0 && cell_num_min <= cells) {
++      datalayer_battery->status.cell_voltages_mV[cell_num_min - 1] = cell_min_mV;
++    }
++    if (cell_num_max > 0 && cell_num_max <= cells) {
++      datalayer_battery->status.cell_voltages_mV[cell_num_max - 1] = cell_max_mV;
++    }
++  }
++
++  // BMS status
++  if (millis() - last_bms_frame_ms > BMS_SILENT_MS) {
++    datalayer_battery->status.real_bms_status = BMS_DISCONNECTED;
++  } else if (err_level >= 3 || sys_sts == 7 || hv_on_off_sts == 3) {
++    datalayer_battery->status.real_bms_status = BMS_FAULT;
++  } else if (hv_on) {
++    datalayer_battery->status.real_bms_status = BMS_ACTIVE;
++  } else {
++    datalayer_battery->status.real_bms_status = BMS_STANDBY;
++  }
++
++  // Events
++  if (thermal_runaway) {
++    set_event(EVENT_THERMAL_RUNAWAY, 0);
++  }
++  if (fuse_blown) {
++    set_event(EVENT_BATTERY_FUSE, 0);
++  } else {
++    clear_event(EVENT_BATTERY_FUSE);
++  }
++  if (isu_sts == 3) {
++    set_event(EVENT_BATTERY_ISOLATION, insulation_kOhm);
++  } else {
++    clear_event(EVENT_BATTERY_ISOLATION);
++  }
++  if (hvil_sts != 0 && last_bms_frame_ms != 0) {
++    set_event(EVENT_HVIL_FAILURE, hvil_sts);
++  } else {
++    clear_event(EVENT_HVIL_FAILURE);
++  }
++  if (relay_main_pos == 3 || relay_total_neg == 3 || relay_prechg == 3) {
++    set_event(EVENT_CONTACTOR_WELDED, 0);
++  }
++}
++
++// ---------------------------------------------------------------- transmit
++
++bool VinFastBattery::want_hv_on() const {
++  if (!hv_requested || !datalayer.system.status.inverter_allows_contactor_closing) {
++    return false;
++  }
++  if (datalayer.system.status.system_status == FAULT) {
++    return false;
++  }
++  if (err_level >= 3) {
++    return false;
++  }
++  return true;
++}
++
++void VinFastBattery::build_vcu_frame(CAN_frame& frame) {
++  frame.FD = false;
++  frame.ext_ID = false;
++  frame.DLC = 8;
++  memset(frame.data.u8, 0, 8);
++  uint8_t* d = frame.data.u8;
++  switch (frame.ID) {
++    case ID_ACM_CRASH:
++      // All crash signals 0 = no crash.
++      break;
++    case ID_VCU_STS1:
++      set_be(d, 19, 2, want_hv_on() ? 1 : 0);  // VCU_BMS_HVOnOff_REQ: 1 = allow
++      break;
++    case ID_VCU_BMS_INFO:
++      set_be(d, 12, 1, 0);  // DC charge relay + open
++      set_be(d, 13, 1, 0);  // DC charge relay - open
++      set_be(d, 14, 1, 0);  // insulation monitoring request: 0 = ON
++      break;
++    case ID_VCU_PTCONTROL:
++      set_be(d, 54, 1, 1);  // VCU_ChargeAllow
++      break;
++    case ID_XGW_NM:
++      d[0] = 0x02;  // source node (gateway)
++      d[1] = 0x10;  // control bit vector: active wakeup
++      break;
++    default:
++      break;
++  }
++}
++
++void VinFastBattery::send_protected(uint16_t id, uint8_t& counter) {
++  CAN_frame frame = {};
++  frame.ID = id;
++  build_vcu_frame(frame);
++  set_be(frame.data.u8, 11, 4, counter);
++  counter = (counter >= 14) ? 0 : counter + 1;
++  Checksum algo = active_checksum();
++  if (algo == Checksum::Unknown) {
++    algo = Checksum::Crc8J1850;  // best guess until learned
++  }
++  frame.data.u8[0] = VinFastCan::compute_checksum(algo, id, frame.data.u8, 8, user_selected_vinfast_crc_params);
++  transmit_can_frame(&frame);
++}
++
++void VinFastBattery::transmit_can(unsigned long currentMillis) {
++  if (user_selected_vinfast_vcu_emulation) {
++    if (currentMillis - previousMillis20 >= INTERVAL_20_MS) {
++      previousMillis20 = currentMillis;
++      send_protected(ID_ACM_CRASH, tx_counter_085);
++      send_protected(ID_VCU_PTCONTROL, tx_counter_219);
++    }
++    if (currentMillis - previousMillis50 >= INTERVAL_50_MS) {
++      previousMillis50 = currentMillis;
++      send_protected(ID_VCU_STS1, tx_counter_199);
++    }
++    if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
++      previousMillis100 = currentMillis;
++      send_protected(ID_VCU_BMS_INFO, tx_counter_217);
++    }
++    if (currentMillis - previousMillis640 >= 640) {
++      previousMillis640 = currentMillis;
++      CAN_frame nm = {};
++      nm.ID = ID_XGW_NM;
++      build_vcu_frame(nm);
++      transmit_can_frame(&nm);
++    }
++  }
++
++  if (did_scan_running && !uds_is_busy() && currentMillis - did_scan_last_ms >= 20) {
++    did_scan_last_ms = currentMillis;
++    did_scan_send_next();
++  }
++
++  transmit_uds_can(currentMillis);
++}
++
++// ---------------------------------------------------------------- UDS
++
++uint8_t VinFastBattery::parse_did_list(const String& text, uint16_t* dids, uint8_t max_dids) {
++  uint8_t count = 0;
++  uint32_t value = 0;
++  uint8_t digits = 0;
++  const char* str = text.c_str();
++  const uint16_t n = text.length();
++  for (uint16_t i = 0; i <= n; i++) {
++    const char c = (i < n) ? str[i] : ',';
++    int nibble = -1;
++    if (c >= '0' && c <= '9')
++      nibble = c - '0';
++    else if (c >= 'a' && c <= 'f')
++      nibble = c - 'a' + 10;
++    else if (c >= 'A' && c <= 'F')
++      nibble = c - 'A' + 10;
++    else if ((c == 'x' || c == 'X') && digits == 1 && value == 0) {
++      digits = 0;  // "0x" prefix
++      continue;
++    }
++    if (nibble >= 0) {
++      value = (value << 4) | nibble;
++      digits++;
++      continue;
++    }
++    // separator
++    if (digits > 0 && digits <= 4 && count < max_dids) {
++      dids[count++] = (uint16_t)value;
++    }
++    value = 0;
++    digits = 0;
++  }
++  return count;
++}
++
++void VinFastBattery::rebuild_pid_list() {
++  pid_list_len = 0;
++  for (uint8_t i = 0; i < cell_did_count; i++) {
++    pid_list[pid_list_len++] = cell_dids[i];
++  }
++  pid_list[pid_list_len++] = 0xF190;  // VIN
++  set_pid_scan_list(pid_list, pid_list_len);
++}
++
++bool VinFastBattery::payload_looks_like_cells(const uint8_t* data, uint16_t length) {
++  if (length < 8 || (length % 2) != 0) {
++    return false;
++  }
++  uint16_t ok = 0;
++  const uint16_t words = length / 2;
++  for (uint16_t i = 0; i < words; i++) {
++    const uint16_t w = (data[2 * i] << 8) | data[2 * i + 1];
++    if ((w >= 2000 && w <= 4500) || (w >= 20000 && w <= 45000)) {
++      ok++;
++    }
++  }
++  return ok * 10 >= words * 9;  // 90 % of the words are cell-like
++}
++
++bool VinFastBattery::decode_cell_payload(uint8_t did_index, const uint8_t* data, uint16_t length) {
++  if (!payload_looks_like_cells(data, length)) {
++    return false;
++  }
++  // Cells of earlier DIDs come first.
++  uint16_t offset = 0;
++  for (uint8_t i = 0; i < did_index; i++) {
++    offset += cells_from_uds[i];
++  }
++  const uint16_t words = length / 2;
++  cells_from_uds[did_index] = words;
++  uint16_t total = 0;
++  for (uint8_t i = 0; i < cell_did_count; i++) {
++    total += cells_from_uds[i];
++  }
++  for (uint16_t i = 0; i < words && offset + i < MAX_AMOUNT_CELLS; i++) {
++    uint16_t w = (data[2 * i] << 8) | data[2 * i + 1];
++    if (w >= 20000) {
++      w /= 10;  // 0.1 mV resolution
++    }
++    datalayer_battery->status.cell_voltages_mV[offset + i] = w;
++  }
++  // Valid once every DID delivered and the total matches the detected series count (or nothing detected yet).
++  bool all = true;
++  for (uint8_t i = 0; i < cell_did_count; i++) {
++    if (cells_from_uds[i] == 0)
++      all = false;
++  }
++  if (all && total > 0 && total <= MAX_AMOUNT_CELLS) {
++    if (cell_count == 0) {
++      cell_count = total;
++    }
++    uds_cells_valid = (total == cell_count);
++  }
++  return true;
++}
++
++uint16_t VinFastBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
++  (void)value;
++  datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
++  if (pid == 0xF190) {
++    const uint16_t n = length < 17 ? length : 17;
++    memcpy(vin, data, n);
++    vin[n] = 0;
++    return 0;
++  }
++  for (uint8_t i = 0; i < cell_did_count; i++) {
++    if (cell_dids[i] == pid) {
++      decode_cell_payload(i, data, length);
++      break;
++    }
++  }
++  return 0;
++}
++
++void VinFastBattery::did_scan_send_next() {
++  if (did_scan_next > 0xFFFF) {
++    did_scan_running = false;
++    did_scan_done = true;
++    logging.printf("VinFast: DID scan finished, %u DIDs answered\n", found_did_count);
++    return;
++  }
++  const uint8_t req[2] = {(uint8_t)(did_scan_next >> 8), (uint8_t)(did_scan_next & 0xFF)};
++  send_sequence_message(STATE_DID_SCAN, SID::ReadDataByIdentifier, req, 2, 2, 0, UdsPriority::Sequence);
++}
++
++void VinFastBattery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
++  if (state != STATE_DID_SCAN) {
++    return;
++  }
++  if (sid == 0x62 && len >= 3) {
++    const uint16_t did = (data[1] << 8) | data[2];
++    if (found_did_count < MAX_FOUND_DIDS) {
++      const bool cells = payload_looks_like_cells(&data[3], len - 3);
++      found_dids[found_did_count++] = {did, (uint16_t)(len - 3), cells};
++      logging.printf("VinFast: DID %04X answered, %u bytes%s\n", did, len - 3, cells ? " (cell voltages?)" : "");
++      // Adopt cell-like DIDs right away if none are configured.
++      if (cells && user_selected_vinfast_cell_dids.length() == 0 && cell_did_count < MAX_CELL_DIDS) {
++        cell_dids[cell_did_count++] = did;
++      }
++    }
++  }
++  did_scan_next++;
++}
++
++void VinFastBattery::on_uds_sequence_timeout(uint16_t state) {
++  if (state == STATE_DID_SCAN) {
++    did_scan_next++;
++  }
++}
++
++// ---------------------------------------------------------------- setup
++
++void VinFastBattery::setup(void) {
++  strncpy(datalayer.system.info.battery_protocol, Name, 63);
++  datalayer.system.info.battery_protocol[63] = '\0';
++
++  user_chemistry = datalayer_battery->info.chemistry;
++
++  // Safe defaults until the pack is detected: LFP limits, no cell count.
++  datalayer_battery->info.max_cell_voltage_mV = LFP_MAX_CELL_MV;
++  datalayer_battery->info.min_cell_voltage_mV = LFP_MIN_CELL_MV;
++  datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
++  datalayer_battery->info.max_design_voltage_dV = 4500;
++  datalayer_battery->info.min_design_voltage_dV = 2500;
++
++  // The BMS owns its contactors; the emulator only has to permit closing.
++  if (allows_contactor_closing) {
++    *allows_contactor_closing = true;
++  }
++
++  setup_uds(ID_DIAG_REQ, ID_DIAG_RESP);
++  cell_did_count = parse_did_list(user_selected_vinfast_cell_dids, cell_dids, MAX_CELL_DIDS);
++  rebuild_pid_list();
++
++  if (user_selected_vinfast_did_scan) {
++    did_scan_running = true;
++    did_scan_next = 0;
++    logging.println("VinFast: DID scan 0x0000-0xFFFF started (20 min to 3 hours)");
++  }
++}
++
++// ---------------------------------------------------------------- web page
++
++String VinFastBattery::get_uds_info_html() {
++  String c;
++  c.reserve(6000);
++  char buf[160];
++
++  c += "<h4>VinFast BMS</h4><table style='width:100%'>";
++  auto row = [&](const char* k, const String& v) {  // NOLINT
++    c += "<tr><td style='text-align:left'>";
++    c += k;
++    c += "</td><td style='text-align:left'>";
++    c += v;
++    c += "</td></tr>";
++  };
++
++  snprintf(buf, sizeof(buf), "%u (%s)", sys_sts, sys_sts_text(sys_sts));
++  row("Trang thai he thong", buf);
++  snprintf(buf, sizeof(buf), "%s / yeu cau tu bo nay: %s", hv_onoff_text(hv_on_off_sts),
++           want_hv_on() ? "DONG" : "NGAT");
++  row("HV", buf);
++  snprintf(buf, sizeof(buf), "%u (%s)", err_level, err_lev_text(err_level));
++  row("Muc loi", buf);
++  snprintf(buf, sizeof(buf), "+ %s, precharge %s, - %s%s", relay_text(relay_main_pos), relay_text(relay_prechg),
++           relay_text(relay_total_neg), relay_err_bits == 0x07 ? "" : " (CO LOI RELAY)");
++  row("Relay", buf);
++  row("Dien ap", t1(pack_voltage_dV) + " V (link " + t1(link_voltage_dV) + ", bus " + t1(bus_voltage_dV) + ", fuse " +
++                     t1(fuse_voltage_dV) + ")");
++  row("Dong dien", t1(pack_current_dA_raw) + " A (BMS, + = xa)");
++  row("SOC", "thuc " + t1(actual_soc_dpct) + " % / hien thi " + t1(display_soc_dpct) + " % / SOH " +
++                 t1(soh_half_pct * 5) + " % / SOE " + t1(soe_half_pct * 5) + " %");
++  snprintf(buf, sizeof(buf), "min %u mV (#%u) / max %u mV (#%u) / chenh %u mV", cell_min_mV, cell_num_min, cell_max_mV,
++           cell_num_max, cell_diff_mV);
++  row("Cell", buf);
++  snprintf(buf, sizeof(buf), "min %d C (#%u) / max %d C (#%u) / pack %d C / nuoc vao %d ra %d / BDU %d %d",
++           cell_temp_min_C, probe_min, cell_temp_max_C, probe_max, pack_temp_C, coolant_in_C, coolant_out_C, bdu1_C,
++           bdu2_C);
++  row("Nhiet do", buf);
++  row("Dong cho phep", "sac " + t1(allow_chg_dA) + " A (dinh " + t1(allow_chg_peak_dA) + ") / xa " +
++                           t1(allow_dischg_dA) + " A (dinh " + t1(allow_dischg_peak_dA) + ")");
++  row("Cong suat cho phep", "sac " + t1(max_chg_power_hW) + " kW / xa " + t1(max_dischg_power_hW) + " kW (dinh " +
++                                t1(max_chg_peak_power_2hW * 2) + " / " + t1(max_dischg_peak_power_2hW * 2) + ")");
++  row("Yeu cau sac tu BMS",
++      t1(chg_voltage_req_dV) + " V / " + t1(chg_current_req_dA) + " A / con " + String(remain_charge_min) + " phut");
++  snprintf(buf, sizeof(buf), "%u kOhm (muc %u)%s", insulation_kOhm, isu_sts, insulation_monitoring ? ", dang do" : "");
++  row("Cach dien", buf);
++  snprintf(buf, sizeof(buf), " kWh, relay lao hoa %u %%, SW %u.%u.%u", contactor_aging_pct, sw_type, sw_phase,
++           sw_version);
++  row("Pin", t1(pack_capacity_hWh) + buf);
++  snprintf(buf, sizeof(buf), "%u cell noi tiep, %s%s", cell_count, chemistry_is_nmc ? "NMC/NCA" : "LFP",
++           cell_count == 0 ? " (dang do...)" : "");
++  row("Tu nhan dien", buf);
++  snprintf(buf, sizeof(buf), "IGN %s, HVIL %u, can bang %s%s, va cham %s", ign_on ? "ON" : "OFF", hvil_sts,
++           balancing ? "dang chay" : "tat", balance_err ? " (LOI)" : "", hw_crash ? "CO" : "khong");
++  row("Khac", buf);
++  row("VIN (UDS)", vin[0] ? String(vin) : String("-"));
++
++  // Checksum learning
++  const Checksum act = active_checksum();
++  snprintf(buf, sizeof(buf), "%s%s (%u khung)", VinFastCan::checksum_name(act),
++           user_selected_vinfast_checksum ? " - dat tay" : (learned == Checksum::Unknown ? " - dang hoc" : " - da hoc"),
++           checksum_frames_seen);
++  row("Checksum", buf);
++  c += "</table>";
++
++  // Fault monitor bits
++  c += "<h4>Co loi BMS (0x225)</h4><ul style='text-align:left'>";
++  bool any = false;
++  for (const auto& f : FAULT_MGR_NAMES) {
++    const bool set = (fault_mgr_bits >> f.bit) & 1;
++    const bool is_error =
++        strncmp(f.name, "ERR", 3) == 0 || strncmp(f.name, "WARN", 4) == 0 || strncmp(f.name, "Invalid", 7) == 0;
++    if (set && is_error) {
++      c += "<li>";
++      c += f.name;
++      c += "</li>";
++      any = true;
++    }
++  }
++  if (!any)
++    c += "<li>Khong co</li>";
++  c += "</ul>";
++
++  c += "<h4>Muc loi (0x455)</h4><ul style='text-align:left'>";
++  any = false;
++  for (const auto& e : BMS_ERROR_NAMES) {
++    const uint8_t level = ((bms_error_raw >> (e.bit - 1)) & 0x03);
++    if (level) {
++      snprintf(buf, sizeof(buf), "<li>%s: muc %u</li>", e.name, level);
++      c += buf;
++      any = true;
++    }
++  }
++  if (!any)
++    c += "<li>Khong co</li>";
++  c += "</ul>";
++
++  // UDS cells / scan
++  c += "<h4>Dien ap tung cell qua UDS (0x693/0x613)</h4><p style='text-align:left'>";
++  if (cell_did_count == 0) {
++    c += "Chua co DID nao. Bat 'Quet DID' trong Cai dat, de chay 20 phut - 3 gio, roi dien DID tim duoc vao o 'DID dien ap "
++         "cell'.";
++  } else {
++    c += "DID: ";
++    for (uint8_t i = 0; i < cell_did_count; i++) {
++      snprintf(buf, sizeof(buf), "%04X(%u cell) ", cell_dids[i], cells_from_uds[i]);
++      c += buf;
++    }
++    c += uds_cells_valid ? " - OK" : " - chua du / chua khop so cell";
++  }
++  c += "</p>";
++  if (did_scan_running || did_scan_done) {
++    snprintf(buf, sizeof(buf), "<p style='text-align:left'>Quet DID: %s, dang o %04lX, tim thay %u</p>",
++             did_scan_running ? "dang chay" : "xong", (unsigned long)(did_scan_next > 0xFFFF ? 0xFFFF : did_scan_next),
++             found_did_count);
++    c += buf;
++    c += "<table style='width:100%'><tr><th>DID</th><th>Byte</th><th>Giong dien ap cell?</th></tr>";
++    for (uint8_t i = 0; i < found_did_count; i++) {
++      snprintf(buf, sizeof(buf), "<tr><td>%04X</td><td>%u</td><td>%s</td></tr>", found_dids[i].did,
++               found_dids[i].length, found_dids[i].cell_like ? "CO" : "");
++      c += buf;
++    }
++    c += "</table>";
++  }
++  return c;
++}
+diff --git a/Software/src/battery/VINFAST-BATTERY.h b/Software/src/battery/VINFAST-BATTERY.h
+new file mode 100644
+index 0000000..9d79ca6
+--- /dev/null
++++ b/Software/src/battery/VINFAST-BATTERY.h
+@@ -0,0 +1,232 @@
++#ifndef VINFAST_BATTERY_H
++#define VINFAST_BATTERY_H
++
++#include <Arduino.h>
++#include "../datalayer/datalayer.h"
++#include "UdsCanBattery.h"
++#include "VINFAST-CAN-UTILS.h"
++
++// VinFast high-voltage battery (VF3, VF5, VF6, VF7, VF8, VF9, VF e34 family)
++// running on its original BMS.
++//
++// The BMS talks on the "battery" CAN bus of the car (500 kbit/s, 11-bit IDs,
++// big-endian signals). Every cyclic frame carries an 8-bit checksum in byte 0
++// and a 4-bit rolling counter (0..14) in the low nibble of byte 1.
++//
++// What this integration does:
++//  - Decodes the BMS broadcast: pack voltage/current, SOC/SOH/SOE, min/max
++//    cell voltage and temperature, allowed charge/discharge current and power,
++//    insulation, relay states, error flags.
++//  - Replaces the VCU/gateway: sends the HV on/off request, charge allowance,
++//    crash status and network management frames the BMS monitors, so it closes
++//    its own contactors when the inverter allows it.
++//  - Learns the checksum algorithm from the frames the BMS sends, and protects
++//    the frames it sends with the same algorithm.
++//  - Detects the number of cells in series and the chemistry (LFP / NMC).
++//  - Reads individual cell voltages over UDS (0x693 -> 0x613) from a set of
++//    DIDs, configurable in the settings, and can scan the BMS for them.
++//
++// Frame layout was taken from the publicly available VinFast BEV battery CAN
++// matrix; it is identical across the VinFast EV range as far as known.
++
++extern bool user_selected_vinfast_invert_current;
++extern bool user_selected_vinfast_vcu_emulation;
++extern bool user_selected_vinfast_did_scan;
++extern uint8_t user_selected_vinfast_checksum;     // 0 = learn from BMS
++extern uint32_t user_selected_vinfast_crc_params;  // Checksum::CustomCrc8 parameters
++extern String user_selected_vinfast_cell_dids;     // "D101,D102,..." hex, empty = none
++
++class VinFastBattery : public UdsCanBattery {
++ public:
++  VinFastBattery() {
++    datalayer_battery = &datalayer.battery;
++    allows_contactor_closing = &datalayer.system.status.battery_allows_contactor_closing;
++    dtc = &datalayer_battery->dtc;
++  }
++
++  virtual void setup(void);
++  virtual void handle_incoming_can_frame(CAN_frame rx_frame);
++  virtual void update_values();
++  virtual void transmit_can(unsigned long currentMillis);
++
++  static constexpr const char* Name = "VinFast (VF3/5/6/7/8/9/e34) original BMS";
++
++  bool supports_contactor_close() override { return true; }
++  void request_open_contactors() override { hv_requested = false; }
++  void request_close_contactors() override { hv_requested = true; }
++  bool supports_real_BMS_status() override { return true; }
++  bool supports_reset_BMS() override { return true; }
++  void reset_BMS() override { request_uds_soft_reset(); }
++
++  String get_uds_info_html() override;
++
++  // Public for unit tests and the web page.
++  VinFastCan::Checksum active_checksum() const;
++  VinFastCan::Checksum learned_checksum() const { return learned; }
++  uint16_t detected_cell_count() const { return cell_count; }
++  bool nmc_detected() const { return chemistry_is_nmc; }
++  uint8_t hv_on_off_state() const { return hv_on_off_sts; }
++
++  // Builds the next frame the VCU emulation sends for the given ID (exposed for tests).
++  void build_vcu_frame(CAN_frame& frame);
++
++  // Parses a "D101,D102" list into dids[], returns the count. Exposed for tests.
++  static uint8_t parse_did_list(const String& text, uint16_t* dids, uint8_t max_dids);
++
++  // CAN IDs (decimal values in the CAN matrix in brackets).
++  static constexpr uint16_t ID_ACM_CRASH = 0x085;      // (133) sent by us
++  static constexpr uint16_t ID_ALLOW_DISCHG = 0x125;   // (293)
++  static constexpr uint16_t ID_ALLOW_CHG = 0x126;      // (294)
++  static constexpr uint16_t ID_CUR_MEAS = 0x174;       // (372)
++  static constexpr uint16_t ID_HV_MEAS1 = 0x176;       // (374)
++  static constexpr uint16_t ID_HV_MEAS2 = 0x177;       // (375)
++  static constexpr uint16_t ID_VCU_STS1 = 0x199;       // (409) sent by us
++  static constexpr uint16_t ID_VOL_MEAS1 = 0x205;      // (517)
++  static constexpr uint16_t ID_VOL_MEAS2 = 0x206;      // (518)
++  static constexpr uint16_t ID_POWER_CONT = 0x209;     // (521)
++  static constexpr uint16_t ID_STS_214 = 0x214;        // (532)
++  static constexpr uint16_t ID_STS = 0x215;            // (533)
++  static constexpr uint16_t ID_CHG_PARAM = 0x216;      // (534)
++  static constexpr uint16_t ID_VCU_BMS_INFO = 0x217;   // (535) sent by us
++  static constexpr uint16_t ID_VCU_PTCONTROL = 0x219;  // (537) sent by us
++  static constexpr uint16_t ID_FAULT_MGR = 0x225;      // (549)
++  static constexpr uint16_t ID_CELL_TEMP = 0x245;      // (581)
++  static constexpr uint16_t ID_COOLANT = 0x249;        // (585)
++  static constexpr uint16_t ID_INSULATION = 0x305;     // (773)
++  static constexpr uint16_t ID_HIST = 0x330;           // (816)
++  static constexpr uint16_t ID_PACK_INFO = 0x332;      // (818)
++  static constexpr uint16_t ID_ECU_INFO = 0x333;       // (819)
++  static constexpr uint16_t ID_RELAY = 0x375;          // (885)
++  static constexpr uint16_t ID_ERROR = 0x455;          // (1109)
++  static constexpr uint16_t ID_WARN = 0x493;           // (1171)
++  static constexpr uint16_t ID_XGW_NM = 0x502;         // (1282) sent by us
++  static constexpr uint16_t ID_BMS_NM = 0x513;         // (1299)
++  static constexpr uint16_t ID_DIAG_RESP = 0x613;      // (1555)
++  static constexpr uint16_t ID_DIAG_REQ = 0x693;       // (1683)
++
++  static constexpr uint8_t MAX_CELL_DIDS = 16;
++  static constexpr uint8_t MAX_FOUND_DIDS = 48;
++
++ protected:
++  uint16_t handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) override;
++  void on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) override;
++  void on_uds_sequence_timeout(uint16_t state) override;
++
++ private:
++  enum : uint16_t { STATE_DID_SCAN = 0x0101 };
++
++  DATALAYER_BATTERY_TYPE* datalayer_battery;
++  bool* allows_contactor_closing;
++
++  // --- decoded BMS values ---
++  int32_t pack_current_dA_raw = 0;  // BMS sign convention, dA
++  uint16_t pack_voltage_dV = 0;
++  uint16_t link_voltage_dV = 0;
++  uint16_t bus_voltage_dV = 0;
++  uint16_t fuse_voltage_dV = 0;
++  uint16_t allow_dischg_dA = 0;
++  uint16_t allow_dischg_peak_dA = 0;
++  uint16_t allow_chg_dA = 0;
++  uint16_t allow_chg_peak_dA = 0;
++  uint8_t cell_num_min = 0;
++  uint8_t cell_num_max = 0;
++  uint16_t cell_min_mV = 0;
++  uint16_t cell_max_mV = 0;
++  uint16_t cell_diff_mV = 0;
++  uint16_t max_dischg_power_hW = 0;  // 0.1 kW
++  uint16_t max_chg_power_hW = 0;
++  uint16_t max_dischg_peak_power_2hW = 0;  // 0.2 kW
++  uint16_t max_chg_peak_power_2hW = 0;
++  uint16_t display_soc_dpct = 0;  // 0.1 %
++  uint16_t actual_soc_dpct = 0;
++  uint8_t soh_half_pct = 0;  // 0.5 %
++  uint8_t soe_half_pct = 0;
++  bool balance_err = false;
++  bool balancing = false;
++  bool ign_on = false;
++  bool hw_crash = false;
++  uint8_t hvil_sts = 0;
++  uint8_t hv_on_off_sts = 0;
++  uint8_t err_level = 0;
++  uint8_t sys_sts = 8;
++  uint8_t isu_sts = 0;
++  uint8_t hv_sts = 0;
++  uint16_t remain_charge_min = 0;
++  uint16_t chg_voltage_req_dV = 0;
++  uint16_t chg_current_req_dA = 0;
++  uint64_t fault_mgr_bits = 0;
++  uint8_t probe_max = 0;
++  uint8_t probe_min = 0;
++  int16_t cell_temp_min_C = 0;
++  int16_t cell_temp_max_C = 0;
++  int16_t pack_temp_C = 0;
++  int16_t coolant_in_C = 0;
++  int16_t coolant_out_C = 0;
++  int16_t bdu1_C = 0;
++  int16_t bdu2_C = 0;
++  bool insulation_monitoring = false;
++  uint16_t insulation_kOhm = 0;
++  bool insulation_valid = false;
++  uint8_t contactor_aging_pct = 0;
++  uint16_t pack_capacity_hWh = 0;  // 0.1 kWh
++  uint8_t sw_type = 0, sw_phase = 0, sw_version = 0;
++  uint8_t relay_main_pos = 0, relay_prechg = 0, relay_total_neg = 0;
++  uint8_t relay_err_bits = 0x07;  // 1 = normal
++  uint64_t bms_error_raw = 0;
++  bool thermal_runaway = false;
++  bool fuse_blown = false;
++  uint8_t warn_byte1 = 0, warn_byte2 = 0;
++  unsigned long last_bms_frame_ms = 0;
++
++  // --- checksum learning ---
++  VinFastCan::Checksum learned = VinFastCan::Checksum::Unknown;
++  uint16_t checksum_frames_seen = 0;
++  uint16_t checksum_matches[(uint8_t)VinFastCan::Checksum::Count] = {};
++  void learn_checksum(const CAN_frame& frame);
++
++  // --- detection ---
++  uint16_t cell_count = 0;
++  uint16_t cell_count_candidate = 0;
++  uint8_t cell_count_votes = 0;
++  bool chemistry_is_nmc = false;
++  battery_chemistry_enum user_chemistry = battery_chemistry_enum::Autodetect;
++  void detect_pack();
++
++  // --- VCU emulation ---
++  bool hv_requested = true;
++  uint8_t tx_counter_085 = 0, tx_counter_199 = 0, tx_counter_217 = 0, tx_counter_219 = 0;
++  unsigned long previousMillis20 = 0;
++  unsigned long previousMillis50 = 0;
++  unsigned long previousMillis100 = 0;
++  unsigned long previousMillis640 = 0;
++  bool want_hv_on() const;
++  void send_protected(uint16_t id, uint8_t& counter);
++
++  // --- UDS cell voltages ---
++  uint16_t cell_dids[MAX_CELL_DIDS] = {};
++  uint8_t cell_did_count = 0;
++  uint16_t pid_list[MAX_CELL_DIDS + 2] = {};
++  uint8_t pid_list_len = 0;
++  uint16_t cells_from_uds[MAX_CELL_DIDS] = {};  // number of cells contributed by each DID
++  bool uds_cells_valid = false;
++  char vin[18] = {0};
++  void rebuild_pid_list();
++  bool decode_cell_payload(uint8_t did_index, const uint8_t* data, uint16_t length);
++
++  // --- DID scan ---
++  bool did_scan_running = false;
++  bool did_scan_done = false;
++  uint32_t did_scan_next = 0;
++  unsigned long did_scan_last_ms = 0;
++  struct FoundDid {
++    uint16_t did;
++    uint16_t length;
++    bool cell_like;
++  };
++  FoundDid found_dids[MAX_FOUND_DIDS] = {};
++  uint8_t found_did_count = 0;
++  void did_scan_send_next();
++  static bool payload_looks_like_cells(const uint8_t* data, uint16_t length);
++};
++
++#endif
+diff --git a/Software/src/battery/VINFAST-CAN-UTILS.h b/Software/src/battery/VINFAST-CAN-UTILS.h
+new file mode 100644
+index 0000000..b25904e
+--- /dev/null
++++ b/Software/src/battery/VINFAST-CAN-UTILS.h
+@@ -0,0 +1,195 @@
++#ifndef VINFAST_CAN_UTILS_H
++#define VINFAST_CAN_UTILS_H
++
++#include <stdint.h>
++
++// Helpers shared by the VinFast battery integration and its unit tests.
++// Kept free of Arduino/datalayer includes so they can be tested on the host.
++
++namespace VinFastCan {
++
++// Reads a big-endian ("Motorola", DBC @0) signal. start_bit is the DBC start
++// bit, i.e. the position of the most significant bit in the usual
++// byte*8 + bit(0 = LSB) numbering.
++inline uint32_t get_be(const uint8_t* data, uint8_t start_bit, uint8_t length) {
++  uint32_t value = 0;
++  int16_t pos = start_bit;
++  for (uint8_t i = 0; i < length; i++) {
++    const uint8_t bit = (data[pos / 8] >> (pos % 8)) & 0x01;
++    value = (value << 1) | bit;
++    if ((pos % 8) == 0) {
++      pos += 15;  // continue at the MSB of the next byte
++    } else {
++      pos -= 1;
++    }
++  }
++  return value;
++}
++
++// Writes a big-endian ("Motorola", DBC @0) signal, see get_be().
++inline void set_be(uint8_t* data, uint8_t start_bit, uint8_t length, uint32_t value) {
++  int16_t pos = start_bit;
++  for (int8_t i = length - 1; i >= 0; i--) {
++    const uint8_t bit = (value >> i) & 0x01;
++    if (bit) {
++      data[pos / 8] |= (1 << (pos % 8));
++    } else {
++      data[pos / 8] &= ~(1 << (pos % 8));
++    }
++    if ((pos % 8) == 0) {
++      pos += 15;
++    } else {
++      pos -= 1;
++    }
++  }
++}
++
++// Candidate checksum algorithms for byte 0 of the VinFast E2E-protected
++// frames. The algorithm is not published, so the integration finds out which
++// one the BMS uses by testing every candidate against the frames it receives,
++// and then protects the frames it sends with the same one.
++enum class Checksum : uint8_t {
++  Unknown = 0,
++  Xor = 1,            // XOR of bytes 1..7
++  Sum = 2,            // sum of bytes 1..7, mod 256
++  SumInverted = 3,    // 0xFF - sum of bytes 1..7
++  Crc8J1850 = 4,      // poly 0x1D, init 0xFF, xorout 0xFF (AUTOSAR CRC8)
++  Crc8J1850Zero = 5,  // poly 0x1D, init 0x00, xorout 0x00
++  Crc8H2F = 6,        // poly 0x2F, init 0xFF, xorout 0xFF (AUTOSAR CRC8H2F)
++  Crc8J1850Id = 7,    // as Crc8J1850, CAN ID low+high byte processed first (E2E P1/P2 style data ID)
++  Crc8H2FId = 8,      // as Crc8H2F, CAN ID low+high byte processed first
++  XorId = 9,          // XOR of bytes 1..7 and the CAN ID low+high byte
++  SumId = 10,         // sum of bytes 1..7 and the CAN ID low+high byte
++  CustomCrc8 = 11,    // CRC8 with user parameters, see custom_crc_params
++  Count = 12
++};
++
++// Parameters of Checksum::CustomCrc8, packed in one 32-bit setting:
++//   bits 31..24 polynomial, 23..16 init, 15..8 xorout,
++//   bit 0: process CAN ID low byte then high byte before the data,
++//   bit 1: reflected (bit-reversed input and output, as in CRC-8/ROHC style).
++// The vinfast_can_tool.py "crc" command prints this value.
++inline uint8_t reflect8(uint8_t v) {
++  uint8_t r = 0;
++  for (uint8_t i = 0; i < 8; i++) {
++    if (v & (1 << i))
++      r |= (uint8_t)(0x80 >> i);
++  }
++  return r;
++}
++
++inline uint8_t custom_crc8(uint32_t params, uint16_t can_id, const uint8_t* data, uint8_t dlc) {
++  const uint8_t poly = (params >> 24) & 0xFF;
++  uint8_t crc = (params >> 16) & 0xFF;
++  const uint8_t xorout = (params >> 8) & 0xFF;
++  const bool with_id = params & 0x01;
++  const bool reflected = params & 0x02;
++  uint8_t bytes[10];
++  uint8_t n = 0;
++  if (with_id) {
++    bytes[n++] = can_id & 0xFF;
++    bytes[n++] = (can_id >> 8) & 0xFF;
++  }
++  for (uint8_t i = 1; i < dlc && n < sizeof(bytes); i++)
++    bytes[n++] = data[i];
++  for (uint8_t i = 0; i < n; i++) {
++    uint8_t b = reflected ? reflect8(bytes[i]) : bytes[i];
++    crc ^= b;
++    for (uint8_t k = 0; k < 8; k++) {
++      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ poly) : (uint8_t)(crc << 1);
++    }
++  }
++  if (reflected)
++    crc = reflect8(crc);
++  return crc ^ xorout;
++}
++
++inline uint8_t crc8_update(uint8_t crc, uint8_t byte, uint8_t poly) {
++  crc ^= byte;
++  for (uint8_t b = 0; b < 8; b++) {
++    crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ poly) : (uint8_t)(crc << 1);
++  }
++  return crc;
++}
++
++inline uint8_t compute_checksum(Checksum algo, uint16_t can_id, const uint8_t* data, uint8_t dlc,
++                                uint32_t custom_crc_params = 0) {
++  const uint8_t id_lo = can_id & 0xFF;
++  const uint8_t id_hi = (can_id >> 8) & 0xFF;
++  uint8_t acc = 0;
++  switch (algo) {
++    case Checksum::Xor:
++    case Checksum::XorId:
++      acc = (algo == Checksum::XorId) ? (uint8_t)(id_lo ^ id_hi) : 0;
++      for (uint8_t i = 1; i < dlc; i++)
++        acc ^= data[i];
++      return acc;
++    case Checksum::Sum:
++    case Checksum::SumInverted:
++    case Checksum::SumId:
++      acc = (algo == Checksum::SumId) ? (uint8_t)(id_lo + id_hi) : 0;
++      for (uint8_t i = 1; i < dlc; i++)
++        acc += data[i];
++      return (algo == Checksum::SumInverted) ? (uint8_t)(0xFF - acc) : acc;
++    case Checksum::Crc8J1850:
++    case Checksum::Crc8J1850Id:
++    case Checksum::Crc8J1850Zero: {
++      uint8_t crc = (algo == Checksum::Crc8J1850Zero) ? 0x00 : 0xFF;
++      if (algo == Checksum::Crc8J1850Id) {
++        crc = crc8_update(crc, id_lo, 0x1D);
++        crc = crc8_update(crc, id_hi, 0x1D);
++      }
++      for (uint8_t i = 1; i < dlc; i++)
++        crc = crc8_update(crc, data[i], 0x1D);
++      return (algo == Checksum::Crc8J1850Zero) ? crc : (uint8_t)(crc ^ 0xFF);
++    }
++    case Checksum::Crc8H2F:
++    case Checksum::Crc8H2FId: {
++      uint8_t crc = 0xFF;
++      if (algo == Checksum::Crc8H2FId) {
++        crc = crc8_update(crc, id_lo, 0x2F);
++        crc = crc8_update(crc, id_hi, 0x2F);
++      }
++      for (uint8_t i = 1; i < dlc; i++)
++        crc = crc8_update(crc, data[i], 0x2F);
++      return crc ^ 0xFF;
++    }
++    case Checksum::CustomCrc8:
++      return custom_crc8(custom_crc_params, can_id, data, dlc);
++    default:
++      return 0;
++  }
++}
++
++inline const char* checksum_name(Checksum algo) {
++  switch (algo) {
++    case Checksum::Xor:
++      return "XOR byte 1-7";
++    case Checksum::Sum:
++      return "SUM byte 1-7";
++    case Checksum::SumInverted:
++      return "0xFF - SUM byte 1-7";
++    case Checksum::Crc8J1850:
++      return "CRC8 SAE-J1850 (AUTOSAR)";
++    case Checksum::Crc8J1850Zero:
++      return "CRC8 0x1D init 0";
++    case Checksum::Crc8H2F:
++      return "CRC8H2F (AUTOSAR)";
++    case Checksum::Crc8J1850Id:
++      return "CRC8 SAE-J1850 + CAN ID";
++    case Checksum::Crc8H2FId:
++      return "CRC8H2F + CAN ID";
++    case Checksum::XorId:
++      return "XOR + CAN ID";
++    case Checksum::SumId:
++      return "SUM + CAN ID";
++    case Checksum::CustomCrc8:
++      return "CRC8 tu dat (VFCRCPAR)";
++    default:
++      return "chua xac dinh";
++  }
++}
++
++}  // namespace VinFastCan
++
++#endif
+diff --git a/Software/src/communication/nvm/comm_nvm.cpp b/Software/src/communication/nvm/comm_nvm.cpp
+index 3c2eb5c..ff8b08f 100644
+--- a/Software/src/communication/nvm/comm_nvm.cpp
++++ b/Software/src/communication/nvm/comm_nvm.cpp
+@@ -2,6 +2,7 @@
+ #include <esp_phy_init.h>  // esp_phy_erase_cal_data_in_nvs()
+ #include "../../battery/BATTERIES.h"
+ #include "../../battery/Battery.h"
++#include "../../battery/VINFAST-BATTERY.h"
+ #ifndef SMALL_FLASH_DEVICE  // Chargers are left out of the small flash devices
+ #include "../../charger/CanCharger.h"
+ #endif  // SMALL_FLASH_DEVICE
+@@ -179,6 +180,15 @@ void init_stored_settings() {
+   user_selected_use_estimated_SOC = settings.getBool("SOCESTIMATED", false);
+   user_selected_use_estimated_charge_limits = settings.getBool("CHGESTIMATED", false);
+   user_selected_tesla_digital_HVIL = settings.getBool("DIGITALHVIL", false);
++  user_selected_vinfast_invert_current = settings.getBool("VFINVCUR", true);
++  user_selected_vinfast_vcu_emulation = settings.getBool("VFVCUEMU", true);
++  user_selected_vinfast_did_scan = settings.getBool("VFDIDSCAN", false);
++  {
++    uint32_t vf_checksum = settings.getUInt("VFCHKSUM", 0);
++    user_selected_vinfast_checksum = vf_checksum < (uint32_t)VinFastCan::Checksum::Count ? vf_checksum : 0;
++  }
++  user_selected_vinfast_cell_dids = settings.getString("VFCELLDIDS");
++  user_selected_vinfast_crc_params = strtoul(settings.getString("VFCRCPAR").c_str(), nullptr, 16);
+ #ifndef SMALL_FLASH_DEVICE
+   user_selected_bmw_i3_soc_havrla = settings.getUInt("BMWI3SOCHAVR", user_selected_bmw_i3_soc_havrla);
+   if (user_selected_bmw_i3_soc_havrla > 2) {
+diff --git a/Software/src/devboard/webserver/settings_html.cpp b/Software/src/devboard/webserver/settings_html.cpp
+index 2e10909..eb031e3 100644
+--- a/Software/src/devboard/webserver/settings_html.cpp
++++ b/Software/src/devboard/webserver/settings_html.cpp
+@@ -2,6 +2,7 @@
+ #include <Arduino.h>
+ #include "../../../src/communication/contactorcontrol/comm_contactorcontrol.h"
+ #include "../../../src/communication/equipmentstopbutton/comm_equipmentstopbutton.h"
++#include "../../battery/VINFAST-CAN-UTILS.h"
+ #ifndef SMALL_FLASH_DEVICE  // Chargers are left out of the small flash devices
+ #include "../../charger/CHARGERS.h"
+ #endif  // SMALL_FLASH_DEVICE
+@@ -1165,6 +1166,40 @@ String raw_settings_processor(const String& var, BatteryEmulatorSettingsStore& s
+     return settings.getBool("INTERLOCKREQ") ? "checked" : "";
+   }
+ 
++  if (var == "VFINVCUR") {
++    return settings.getBool("VFINVCUR", true) ? "checked" : "";
++  }
++
++  if (var == "VFVCUEMU") {
++    return settings.getBool("VFVCUEMU", true) ? "checked" : "";
++  }
++
++  if (var == "VFDIDSCAN") {
++    return settings.getBool("VFDIDSCAN", false) ? "checked" : "";
++  }
++
++  if (var == "VFCELLDIDS") {
++    return settings.getString("VFCELLDIDS");
++  }
++
++  if (var == "VFCRCPAR") {
++    return settings.getString("VFCRCPAR");
++  }
++
++  if (var == "VFCHKSUM") {
++    uint32_t selected = settings.getUInt("VFCHKSUM", 0);
++    if (selected >= (uint32_t)VinFastCan::Checksum::Count) {
++      selected = 0;
++    }
++    String options;
++    for (uint8_t i = 0; i < (uint8_t)VinFastCan::Checksum::Count; i++) {
++      options += "<option value='" + String(i) + "'" + (i == selected ? " selected" : "") + ">";
++      options += (i == 0) ? "Learn from BMS (auto)" : VinFastCan::checksum_name((VinFastCan::Checksum)i);
++      options += "</option>";
++    }
++    return options;
++  }
++
+   if (var == "LEAFAUTOOFS") {
+     return settings.getBool("LEAFAUTOOFS", true) ? "checked" : "";
+   }
+@@ -1755,6 +1790,11 @@ String qnhck_zero_text(uint16_t zero_mV) {
+       display: contents;
+     }
+ 
++    form .if-vinfast { display: none; }
++    form[data-battery="62"] .if-vinfast {
++      display: contents;
++    }
++
+     form .if-estimated { display: none; } /* Integrations with manually set charge/discharge power */
+     form[data-battery="3"] .if-estimated, 
+     form[data-battery="4"] .if-estimated, 
+@@ -2169,6 +2209,28 @@ String qnhck_zero_text(uint16_t zero_mV) {
+           </select>
+         </div>
+ 
++        <div class="if-vinfast">
++          <label for='VFINVCUR'>BMS current positive = discharge: </label>
++          <input type='checkbox' name='VFINVCUR' id='VFINVCUR' value='on' %VFINVCUR%
++            title="VinFast BMS reports discharge as positive current. Untick if charge and discharge show the wrong way round." />
++          <label for='VFVCUEMU'>Act as VCU (close contactors): </label>
++          <input type='checkbox' name='VFVCUEMU' id='VFVCUEMU' value='on' %VFVCUEMU%
++            title="Send the VCU/gateway frames the BMS needs to close its contactors. Untick only for listen-only use next to a car." />
++          <label for='VFCHKSUM'>Frame checksum: </label>
++          <select name='VFCHKSUM' id='VFCHKSUM'>
++          %VFCHKSUM%
++          </select>
++          <label for='VFCRCPAR'>Custom CRC8 parameters (hex): </label>
++          <input type='text' name='VFCRCPAR' id='VFCRCPAR' value="%VFCRCPAR%"
++            pattern="(0[xX])?[0-9A-Fa-f]{0,8}" title="Only for 'CRC8 tu dat'. Value printed by vinfast_can_tool.py crc, e.g. 1DFFFF00" />
++          <label for='VFCELLDIDS'>Cell voltage DIDs (hex, comma separated): </label>
++          <input type='text' name='VFCELLDIDS' id='VFCELLDIDS' value="%VFCELLDIDS%"
++            pattern="[0-9A-Fa-fxX, ]*" title="UDS DIDs that hold the cell voltages, in cell order, for example D101,D102" />
++          <label for='VFDIDSCAN'>Scan BMS for DIDs at boot: </label>
++          <input type='checkbox' name='VFDIDSCAN' id='VFDIDSCAN' value='on' %VFDIDSCAN%
++            title="Reads every DID 0000-FFFF once after boot and lists the ones the BMS answers on the battery page" />
++        </div>
++
+ )rawliteral" BMWI3_SOCHAVR_SETTING_HTML R"rawliteral(
+         <div class="if-estimated">
+         <label>Manual charging power, watt: </label>
+diff --git a/Software/src/devboard/webserver/webserver.cpp b/Software/src/devboard/webserver/webserver.cpp
+index 17b7c96..b641c66 100644
+--- a/Software/src/devboard/webserver/webserver.cpp
++++ b/Software/src/devboard/webserver/webserver.cpp
+@@ -642,7 +642,7 @@ void init_webserver() {
+       "PYLONOFFSET",  "PYLONORDER",    "DEYEBYD",    "NCCONTACTOR",  "TRIBTR",        "CNTCTRLTRI",     "ESPNOWENABLED",
+       "PRIMOGEN24",   "LOWPASSFILTER", "WEBAUTH",    "SLOWCANINV",   "CHGTAPERSOC",   "MEASURECPUTEMP", "SYSLOGEN",
+       "PERBMSDEFSOC", "PERBMSSKIPBAL", "INVOFFGRID", "CHGESTIMATED", "MQTTHEAP",      "HADISCFWU",      "INVACCREB",
+-      "LEAFAUTOOFS",  "PARHEADROOM",
++      "LEAFAUTOOFS",  "PARHEADROOM",   "VFINVCUR",   "VFVCUEMU",     "VFDIDSCAN",
+ #ifndef SMALL_FLASH_DEVICE
+       "CTINVERT",
+ #endif  // SMALL_FLASH_DEVICE
+@@ -658,15 +658,15 @@ void init_webserver() {
+       "GTWCHASSIS",    "GTWPACK",       "LEDMODE",    "GPIOOPT1",   "GPIOOPT2",     "GPIOOPT3",      "INVSUNTYPE",
+       "GPIOOPT4",      "PYLONBAUD",     "PYLONBRAND", "DALYPWRPCT", "DALYPWRDV",    "DALYDVSTART",   "DALYPWRDEG",
+       "DALYPWR0C",     "GPIOOPT5",      "GPIOOPT6",   "INVICNT",    "FOXESSTYPE",   "FOXESSSUBTYPE", "FOXESSMODULES",
+-      "CHGTAPERSTART", "CHGTAPERFLOOR", "SYSLOGPORT", "SYSLOGFAC",  "PERBMSRESETH",
++      "CHGTAPERSTART", "CHGTAPERFLOOR", "SYSLOGPORT", "SYSLOGFAC",  "PERBMSRESETH", "VFCHKSUM",
+ #ifndef SMALL_FLASH_DEVICE
+       "CTVNOM",        "CTANOM",        "QNHIPN",     "QNHVO",      "BMWI3SOCHAVR", "BMWI3ENDCHGW",  "BMWI3RAMPMV",
+ #endif  // SMALL_FLASH_DEVICE
+   };
+ 
+-  const char* stringSettingNames[] = {"APPASSWORD", "HOSTNAME",    "MQTTSERVER", "MQTTUSER",  "MQTTPASSWORD",
+-                                      "HTTPUSER",   "HTTPPASS",    "LOCALIP",    "GATEWAY",   "SUBNET",
+-                                      "DNS",        "HADISCTOPIC", "SYSLOGIP",   "ESPNOWMACS"};
++  const char* stringSettingNames[] = {
++      "APPASSWORD", "HOSTNAME", "MQTTSERVER", "MQTTUSER",    "MQTTPASSWORD", "HTTPUSER",   "HTTPPASS",   "LOCALIP",
++      "GATEWAY",    "SUBNET",   "DNS",        "HADISCTOPIC", "SYSLOGIP",     "ESPNOWMACS", "VFCELLDIDS", "VFCRCPAR"};
+ 
+   // Balancing strategy of the 1st, 2nd and 3rd Nissan LEAF pack
+   const char* leafChgStaRqNames[] = {"CHGSTARQ", "CHGSTARQ2", "CHGSTARQ3"};
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index 0188c0f..a523358 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -178,6 +178,7 @@ add_executable(tests
+     ../Software/src/battery/THUNDERSTRUCK-BMS.cpp
+     ../Software/src/battery/GEELY-SEA-BATTERY.cpp
+     ../Software/src/battery/UdsCanBattery.cpp
++    ../Software/src/battery/VINFAST-BATTERY.cpp
+     ../Software/src/battery/VOLVO-SPA-BATTERY.cpp
+     ../Software/src/battery/VOLVO-SPA-HYBRID-BATTERY.cpp
+     ../Software/src/inverter/AFORE-CAN.cpp
+diff --git a/test/battery/VinFastBatteryTest.cpp b/test/battery/VinFastBatteryTest.cpp
+new file mode 100644
+index 0000000..6818f36
+--- /dev/null
++++ b/test/battery/VinFastBatteryTest.cpp
+@@ -0,0 +1,265 @@
++#include <gtest/gtest.h>
++
++#include "../../Software/src/battery/VINFAST-BATTERY.h"
++#include "../../Software/src/datalayer/datalayer.h"
++
++#include "Arduino.h"
++
++using VinFastCan::Checksum;
++using VinFastCan::compute_checksum;
++using VinFastCan::get_be;
++using VinFastCan::set_be;
++
++namespace {
++
++class TestableVinFast : public VinFastBattery {
++ public:
++  using VinFastBattery::handle_pid;
++};
++
++uint8_t g_counter = 0;
++
++CAN_frame bms_frame(uint16_t id, Checksum algo = Checksum::Crc8J1850) {
++  CAN_frame f = {};
++  f.ID = id;
++  f.DLC = 8;
++  set_be(f.data.u8, 11, 4, g_counter);
++  g_counter = (g_counter + 1) % 15;
++  (void)algo;
++  return f;
++}
++
++void seal(CAN_frame& f, Checksum algo) {
++  f.data.u8[0] = compute_checksum(algo, f.ID, f.data.u8, 8, user_selected_vinfast_crc_params);
++}
++
++// One cycle of the BMS broadcast describing a 122S LFP pack at rest, 60 % SOC.
++void feed_cycle(VinFastBattery& b, Checksum algo, uint16_t pack_dV = 4281, int32_t current_dA_bms = 3,
++                uint8_t hv_state = 2) {
++  CAN_frame f;
++
++  f = bms_frame(VinFastBattery::ID_HV_MEAS1);
++  set_be(f.data.u8, 23, 16, pack_dV);
++  set_be(f.data.u8, 39, 16, pack_dV);
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_CUR_MEAS);
++  set_be(f.data.u8, 23, 16, (uint32_t)(current_dA_bms + 32768));
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_VOL_MEAS1);
++  set_be(f.data.u8, 23, 8, 102);    // cell number of min
++  set_be(f.data.u8, 31, 8, 17);     // cell number of max
++  set_be(f.data.u8, 36, 13, 3491);  // min mV
++  set_be(f.data.u8, 52, 13, 3527);  // max mV
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_VOL_MEAS2);
++  set_be(f.data.u8, 20, 13, 36);
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_STS);
++  set_be(f.data.u8, 12, 1, 1);         // balance normal
++  set_be(f.data.u8, 19, 2, hv_state);  // HV on/off status
++  set_be(f.data.u8, 25, 10, 600);      // 60.0 %
++  set_be(f.data.u8, 29, 4, 2);         // HV up
++  set_be(f.data.u8, 47, 8, 177);       // SOH 88.5 %
++  set_be(f.data.u8, 55, 8, 120);       // SOE 60 %
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_ALLOW_CHG);
++  set_be(f.data.u8, 23, 16, 600);  // 60 A
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_ALLOW_DISCHG);
++  set_be(f.data.u8, 23, 16, 1500);  // 150 A
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_POWER_CONT);
++  set_be(f.data.u8, 23, 12, 800);  // discharge 80.0 kW
++  set_be(f.data.u8, 27, 12, 480);  // charge 48.0 kW
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_CELL_TEMP);
++  set_be(f.data.u8, 31, 8, 22 + 40);
++  set_be(f.data.u8, 47, 8, 25 + 40);
++  set_be(f.data.u8, 55, 8, 28 + 40);
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++
++  f = bms_frame(VinFastBattery::ID_PACK_INFO);
++  set_be(f.data.u8, 23, 16, 187);  // 18.7 kWh
++  seal(f, algo);
++  b.handle_incoming_can_frame(f);
++}
++
++}  // namespace
++
++TEST(VinFastBatteryTests, BitHelpersRoundTrip) {
++  uint8_t d[8] = {};
++  set_be(d, 52, 13, 3527);
++  EXPECT_EQ(get_be(d, 52, 13), 3527u);
++  set_be(d, 11, 4, 9);
++  EXPECT_EQ(d[1] & 0x0F, 9);
++  EXPECT_EQ(get_be(d, 52, 13), 3527u);  // untouched by the counter
++}
++
++TEST(VinFastBatteryTests, LearnsChecksumAlgorithmFromBms) {
++  for (Checksum algo : {Checksum::Crc8J1850, Checksum::Xor, Checksum::Crc8H2FId}) {
++    TestableVinFast b;
++    b.setup();
++    for (int i = 0; i < 10; i++) {
++      feed_cycle(b, algo);
++    }
++    EXPECT_EQ(b.learned_checksum(), algo) << VinFastCan::checksum_name(algo);
++  }
++}
++
++TEST(VinFastBatteryTests, DecodesBroadcastIntoDatalayer) {
++  TestableVinFast b;
++  datalayer.battery.info.chemistry = battery_chemistry_enum::Autodetect;
++  b.setup();
++  feed_cycle(b, Checksum::Crc8J1850, 4281, 3, 2);
++  b.update_values();
++
++  EXPECT_EQ(datalayer.battery.status.voltage_dV, 4281);
++  EXPECT_EQ(datalayer.battery.status.current_dA, -3);  // BMS +0.3 A discharge -> emulator -0.3 A
++  EXPECT_EQ(datalayer.battery.status.real_soc, 6000);
++  EXPECT_EQ(datalayer.battery.status.soh_pptt, 8850);
++  EXPECT_EQ(datalayer.battery.status.cell_min_voltage_mV, 3491);
++  EXPECT_EQ(datalayer.battery.status.cell_max_voltage_mV, 3527);
++  EXPECT_EQ(datalayer.battery.status.temperature_min_dC, 220);
++  EXPECT_EQ(datalayer.battery.status.temperature_max_dC, 280);
++  EXPECT_EQ(datalayer.battery.info.total_capacity_Wh, 18700u);
++  // charge: min(60 A * 428.1 V = 25686 W, 48 kW); discharge: min(150 A * 428.1 V = 64215 W, 80 kW)
++  EXPECT_EQ(datalayer.battery.status.max_charge_power_W, 25686u);
++  EXPECT_EQ(datalayer.battery.status.max_discharge_power_W, 64215u);
++  EXPECT_EQ(datalayer.battery.status.real_bms_status, BMS_ACTIVE);
++}
++
++TEST(VinFastBatteryTests, NoPowerWhileHvIsOff) {
++  TestableVinFast b;
++  b.setup();
++  feed_cycle(b, Checksum::Crc8J1850, 4281, 0, 0);
++  b.update_values();
++  EXPECT_EQ(datalayer.battery.status.max_charge_power_W, 0u);
++  EXPECT_EQ(datalayer.battery.status.max_discharge_power_W, 0u);
++  EXPECT_EQ(datalayer.battery.status.real_bms_status, BMS_STANDBY);
++}
++
++TEST(VinFastBatteryTests, DetectsCellCountAndLfp) {
++  TestableVinFast b;
++  datalayer.battery.info.chemistry = battery_chemistry_enum::Autodetect;
++  b.setup();
++  for (int i = 0; i < 30; i++) {
++    feed_cycle(b, Checksum::Crc8J1850);  // 428.1 V / 3.509 V = 122
++    b.update_values();
++  }
++  EXPECT_EQ(b.detected_cell_count(), 122);
++  EXPECT_FALSE(b.nmc_detected());
++  EXPECT_EQ(datalayer.battery.info.number_of_cells, 122);
++  EXPECT_EQ(datalayer.battery.info.max_design_voltage_dV, 122u * 3650 / 100);
++  EXPECT_EQ(datalayer.battery.info.min_design_voltage_dV, 122u * 2800 / 100);
++}
++
++TEST(VinFastBatteryTests, HvRequestFollowsInverterPermission) {
++  TestableVinFast b;
++  b.setup();
++  CAN_frame f = {};
++  f.ID = VinFastBattery::ID_VCU_STS1;
++
++  datalayer.system.status.inverter_allows_contactor_closing = true;
++  b.build_vcu_frame(f);
++  EXPECT_EQ(get_be(f.data.u8, 19, 2), 1u);
++  EXPECT_EQ(f.data.u8[2], 0x04);
++
++  datalayer.system.status.inverter_allows_contactor_closing = false;
++  b.build_vcu_frame(f);
++  EXPECT_EQ(get_be(f.data.u8, 19, 2), 0u);
++
++  datalayer.system.status.inverter_allows_contactor_closing = true;
++  b.request_open_contactors();
++  b.build_vcu_frame(f);
++  EXPECT_EQ(get_be(f.data.u8, 19, 2), 0u);
++}
++
++TEST(VinFastBatteryTests, ChargeAllowedBitPosition) {
++  TestableVinFast b;
++  CAN_frame f = {};
++  f.ID = VinFastBattery::ID_VCU_PTCONTROL;
++  b.build_vcu_frame(f);
++  EXPECT_EQ(f.data.u8[6], 0x40);  // start bit 54 = byte 6 bit 6
++}
++
++TEST(VinFastBatteryTests, ParsesDidList) {
++  uint16_t dids[4] = {};
++  EXPECT_EQ(VinFastBattery::parse_did_list("D101, 0xd102,D103", dids, 4), 3);
++  EXPECT_EQ(dids[0], 0xD101);
++  EXPECT_EQ(dids[1], 0xD102);
++  EXPECT_EQ(dids[2], 0xD103);
++  EXPECT_EQ(VinFastBattery::parse_did_list("", dids, 4), 0);
++  EXPECT_EQ(VinFastBattery::parse_did_list("12345,F190", dids, 4), 1);  // too long entry skipped
++  EXPECT_EQ(dids[0], 0xF190);
++}
++
++TEST(VinFastBatteryTests, CellVoltagesFromTwoDids) {
++  user_selected_vinfast_cell_dids = "D101,D102";
++  TestableVinFast b;
++  b.setup();
++  uint8_t payload[122];
++  for (int i = 0; i < 61; i++) {
++    const uint16_t mv = 3400 + i;
++    payload[2 * i] = mv >> 8;
++    payload[2 * i + 1] = mv & 0xFF;
++  }
++  b.handle_pid(0xD101, 0, payload, sizeof(payload));
++  b.handle_pid(0xD102, 0, payload, sizeof(payload));
++  EXPECT_EQ(datalayer.battery.status.cell_voltages_mV[0], 3400);
++  EXPECT_EQ(datalayer.battery.status.cell_voltages_mV[60], 3460);
++  EXPECT_EQ(datalayer.battery.status.cell_voltages_mV[61], 3400);
++  EXPECT_EQ(datalayer.battery.status.cell_voltages_mV[121], 3460);
++  EXPECT_EQ(b.detected_cell_count(), 122);
++  user_selected_vinfast_cell_dids = "";
++}
++
++TEST(VinFastBatteryTests, StatusPageRenders) {
++  TestableVinFast b;
++  b.setup();
++  feed_cycle(b, Checksum::Crc8J1850);
++  b.update_values();
++  const String html = b.get_uds_info_html();
++  const std::string s = html.c_str();
++  EXPECT_NE(s.find("HV ON"), std::string::npos);
++  EXPECT_NE(s.find("428.1 V"), std::string::npos);
++  EXPECT_NE(s.find("SOH 88.5 %"), std::string::npos);
++  EXPECT_NE(s.find("sac 48.0 kW"), std::string::npos);
++}
++
++TEST(VinFastBatteryTests, CustomCrcMatchesBuiltIns) {
++  uint8_t d[8] = {0x00, 0x05, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
++  for (uint16_t id : {0x125, 0x215, 0x375}) {
++    EXPECT_EQ(compute_checksum(Checksum::CustomCrc8, id, d, 8, 0x1DFFFF00),
++              compute_checksum(Checksum::Crc8J1850, id, d, 8));
++    EXPECT_EQ(compute_checksum(Checksum::CustomCrc8, id, d, 8, 0x2FFFFF01),
++              compute_checksum(Checksum::Crc8H2FId, id, d, 8));
++  }
++}
++
++TEST(VinFastBatteryTests, LearnsCustomCrcWhenConfigured) {
++  user_selected_vinfast_crc_params = 0x07000000;  // CRC-8/SMBUS
++  TestableVinFast b;
++  b.setup();
++  for (int i = 0; i < 10; i++) {
++    feed_cycle(b, Checksum::CustomCrc8);
++  }
++  EXPECT_EQ(b.learned_checksum(), Checksum::CustomCrc8);
++  user_selected_vinfast_crc_params = 0;
++}
+diff --git a/tools/vinfast/.gitignore b/tools/vinfast/.gitignore
+new file mode 100644
+index 0000000..c18dd8d
+--- /dev/null
++++ b/tools/vinfast/.gitignore
+@@ -0,0 +1 @@
++__pycache__/
+diff --git a/tools/vinfast/README_VI.md b/tools/vinfast/README_VI.md
+new file mode 100644
+index 0000000..69faba9
+--- /dev/null
++++ b/tools/vinfast/README_VI.md
+@@ -0,0 +1,109 @@
++# Pin VinFast (BMS zin) → biến tần hybrid HV — INSOLAR
++
++Bản này là Battery-Emulator (mã nguồn mở, GPL-3.0) có thêm driver cho pin xe VinFast chạy BMS zin.
++Biến tần nhìn thấy pin như một pin lưu trữ HV bình thường. Chọn giao thức biến tần có sẵn của Battery-Emulator, ví dụ **Pylontech HV**, giống cách bản "TechboxCorp" đang làm.
++
++> **Trạng thái:** firmware đã build và đã chạy kiểm thử tự động (744 bài test, gồm 12 bài cho VinFast) trên log CAN giả lập.
++> **CHƯA thử với pin thật.** Lần cắm đầu tiên phải làm theo mục 6, có người theo dõi, chưa nối HV ra biến tần.
++
++---
++
++## 1. Đã làm được gì
++
++| Chức năng | Cách làm |
++|---|---|
++| Đọc BMS: áp, dòng, SOC/SOH/SOE, cell min/max, nhiệt độ, dòng và công suất cho phép sạc/xả, cách điện, trạng thái relay, cờ lỗi | Giải mã khung CAN bus pin (500 kbit/s) theo ma trận CAN BEV của VinFast được công khai trên GitHub. Bản "TechboxCorp" hiển thị đúng các thông số này. |
++| Tự đóng contactor | Thiết bị đóng vai VCU và gateway, gửi các khung 0x199 (xin bật HV), 0x219 (cho phép sạc), 0x085 (không va chạm), 0x217 và 0x502 (giữ BMS thức) |
++| Checksum byte 0 (không công khai) | **Tự học** từ khung BMS gửi ra (thử 10 thuật toán phổ biến). Nếu không khớp, công cụ Python dò mọi CRC8 rồi nhập tham số vào phần Cài đặt |
++| Nhận đủ các đời VF | Tự đo **số cell nối tiếp** (áp pack ÷ áp cell trung bình) và **hóa học** (LFP hay NMC). Dung lượng kWh lấy từ chính BMS |
++| Điện áp từng cell | Đọc qua UDS (0x693 → 0x613). Có chế độ **quét DID** để tìm, vì VinFast không công bố DID |
++| An toàn | Khi BMS chưa báo HV ON thì công suất cho phép bằng 0. BMS báo lỗi mức ≥3 thì gỡ yêu cầu HV. Khi có thermal runaway, cầu chì đứt, rò cách điện, HVIL hở hoặc relay dính thì phát sự kiện lỗi |
++| Trang web | Trang pin hiện bảng trạng thái BMS VinFast, cờ lỗi 0x225/0x455, kết quả quét DID |
++
++## 2. Phần cứng
++
++- Mạch chạy Battery-Emulator có **2 cổng CAN**: một cổng cho pin, một cổng cho biến tần. Có hai loại mạch có file firmware dựng sẵn:
++  - **LilyGo T-2CAN** (ESP32-S3): file `firmware/lilygo_2CAN_330/` (khuyên dùng)
++  - **LilyGo T-CAN485** (+ module MCP2515 cho CAN thứ hai): file `firmware/lilygo_330/`
++- Nguồn 12 V ổn định (acquy hoặc nguồn tổ ong 12 V có acquy đệm) cấp cho BMS và mạch.
++- Biến tần hybrid **HV**. Kiểm tra dải điện áp pin của biến tần phải bao trùm dải của pack, ví dụ VF3 122S LFP là khoảng 340–445 V.
++- Cầu chì DC, CB DC và cáp HV đúng tiết diện.
++
++## 3. Đấu nối giắc hạ áp của pack
++
++Cần tìm trên giắc LV của pack (sơ đồ đi dây xe hoặc đo thực tế) các chân sau:
++
++1. **KL30 +12 V** và **GND**.
++2. **KL15 / wake (IGN)**: cấp 12 V để đánh thức BMS. Trên trang web, dòng "IGN" phải hiện ON.
++3. **CAN-H / CAN-L của bus pin**, nối vào cổng CAN "Battery" của mạch. Không dùng bus OBD hay PT.
++4. **HVIL**: vòng khóa liên động HV phải được nối kín. Nếu dòng "HVIL" trên trang web khác 0 thì vòng đang hở.
++
++Tôi không có sơ đồ chân giắc của từng đời VF, nên phần này anh phải tự tìm hoặc đo. **Tuyệt đối không mở vỏ pack.**
++
++## 4. Nạp firmware
++
++- **Lần đầu (qua USB):** dùng file `*.factory.bin` với esptool:
++  `esptool.py --chip esp32s3 write_flash 0x0 firmware.factory.bin`
++  Với T-CAN485 thì thay `--chip esp32`.
++- **Mạch đã chạy Battery-Emulator:** vào web → OTA → nạp `firmware.bin`.
++- **Tự build:** `pip install platformio` rồi chạy `pio run -e lilygo_2CAN_330` trong thư mục source.
++
++## 5. Cài đặt trên web (Wi-Fi "Battery-Emulator", mật khẩu 123456789)
++
++1. **Battery:** chọn `VinFast (VF3/5/6/7/8/9/e34) original BMS`.
++2. **Inverter protocol:** chọn giao thức hợp với biến tần (Pylontech HV, BYD HVS…). Xem bảng tương thích trong wiki Battery-Emulator.
++3. Phần VinFast:
++   - *BMS current positive = discharge*: để mặc định (tick).
++   - *Act as VCU*: tick. Bỏ tick chỉ khi cắm nghe lén cạnh xe thật.
++   - *Frame checksum*: để **Learn from BMS (auto)**.
++   - *Battery chemistry*: để Autodetect, hoặc chọn LFP/NMC nếu đã biết chắc. Chọn tay thì luôn được ưu tiên.
++
++## 6. Lần chạy đầu (chưa nối HV ra biến tần)
++
++Mở trang **Battery** trên web và kiểm tra theo thứ tự:
++
++1. **Checksum** phải hiện "da hoc". Nếu cứ "dang hoc" mãi thì xem mục 8.
++2. **Tu nhan dien** phải hiện đúng số cell (VF3 = 122) và đúng hóa học.
++3. **Trang thai he thong** phải là 1 ("san sang dong HV"). **Muc loi** phải là 0.
++4. **Co loi BMS (0x225)** phải trống. Ý nghĩa ba cờ quan trọng nhất:
++   - `ERR: HV state request from VCU (0x199)`: BMS không chấp nhận khung 0x199, thường do sai checksum.
++   - `ERR: charge allowed from VCU (0x219)`: tương tự, với khung 0x219.
++   - `ERR: crash state from ACM (0x085)`: tương tự, với khung 0x085.
++5. Bấm **Close contactors**. **Relay** phải chuyển sang "precharge" rồi "+ dong, - dong", và **HV** chuyển sang "HV ON".
++6. Chỉ khi mọi bước trên đều ổn mới nối HV ra biến tần.
++
++## 7. Lấy điện áp từng cell
++
++1. Trong phần Cài đặt, tick **Scan BMS for DIDs at boot**, lưu, rồi khởi động lại.
++2. Để chạy từ 20 phút đến 3 giờ. Trên trang Battery, các DID nào được đánh dấu "CO" ở cột "Giong dien ap cell?" sẽ được dùng ngay.
++3. Ghi các DID đó vào ô **Cell voltage DIDs**, ví dụ `D101,D102`, rồi bỏ tick quét và lưu lại.
++
++## 8. Khi có vấn đề: ghi log CAN và dùng công cụ
++
++Bật CAN logger của Battery-Emulator (ghi ra USB hoặc thẻ SD), cho chạy khoảng 30 giây, rồi dùng công cụ:
++
++```
++python3 vinfast_can_tool.py summary   log.txt   # ID nào có, chu kỳ, có phải VinFast không
++python3 vinfast_can_tool.py checksum  log.txt   # tìm thuật toán checksum, in ra giá trị cài đặt
++python3 vinfast_can_tool.py decode    log.txt --csv bms.csv
++python3 vinfast_can_tool.py uds       log.txt   # DID nào trả lời, DID nào là điện áp cell
++python3 vinfast_can_tool.py correlate log.txt --target 176:23:16   # tìm tín hiệu nếu pack dùng ma trận khác
++python3 vinfast_can_tool.py selftest
++```
++
++Nếu `checksum` in ra "CRC8 tu dat", đặt *Frame checksum* = `CRC8 tu dat` và nhập giá trị hex nó in ra vào ô *Custom CRC8 parameters*.
++
++Gửi tôi file log là tôi đọc và chỉnh driver được.
++
++## 9. Giới hạn đã biết
++
++- Ma trận CAN được lấy từ VF8/VF9. Đời VF3 khớp theo ảnh màn hình của TechboxCorp, nhưng chưa được kiểm chứng bằng log thật.
++- Chưa rõ BMS có cần thêm khung nào khác để đóng HV hay không, ví dụ trạng thái khóa điện BCM 0x112. Các cờ lỗi trên trang web sẽ cho biết.
++- Mỗi lần chỉ hỗ trợ 1 pack, chưa ghép song song 2–3 pack.
++- Nếu BMS chỉ cho đọc DID điện áp cell trong phiên mở rộng (extended session) thì phải bổ sung thêm code.
++
++## 10. File thay đổi so với Battery-Emulator gốc (commit 11c2e7c)
++
++- Mới: `Software/src/battery/VINFAST-BATTERY.{h,cpp}`, `VINFAST-CAN-UTILS.h`, `test/battery/VinFastBatteryTest.cpp`, `tools/vinfast/*`
++- Sửa: `Battery.h`, `BATTERIES.cpp`, `comm_nvm.cpp`, `settings_html.cpp`, `webserver.cpp`, `test/CMakeLists.txt`
++- Bản vá riêng: `vinfast.patch` (áp vào bản gốc bằng `git apply vinfast.patch`)
+diff --git a/tools/vinfast/vinfast_can_tool.py b/tools/vinfast/vinfast_can_tool.py
+new file mode 100644
+index 0000000..fdc4665
+--- /dev/null
++++ b/tools/vinfast/vinfast_can_tool.py
+@@ -0,0 +1,662 @@
++#!/usr/bin/env python3
++"""
++vinfast_can_tool.py - CAN log helper for the VinFast battery integration.
++
++Pure Python 3, no extra packages. Reads CAN logs from:
++  - Battery-Emulator CAN logger   "(12997.100) RX6 7ec [8] 10 3e 62 01 01 ef fb e7"
++  - candump -L                    "(1600000000.123456) can0 215#0102030405060708"
++  - candump (default)             "  can0  215   [8]  01 02 03 04 05 06 07 08"
++  - SavvyCAN / GVRET CSV          "Time Stamp,ID,Extended,Dir,Bus,LEN,D1,...,D8"
++  - plain                         "215 01 02 03 04 05 06 07 08"
++
++Commands
++  summary   <log>                     IDs, counts, cycle times, which ones are known VinFast frames
++  decode    <log> [--csv out.csv]     decode all known BMS signals, print first/last/min/max
++  checksum  <log>                     find the byte-0 checksum algorithm and print the setting to use
++  uds       <log>                     reassemble UDS answers (0x613), list DIDs, flag cell-voltage DIDs
++  correlate <log> --target ID:START:LEN
++                                      rank every 8/16-bit field of every frame by correlation with a
++                                      known signal (to find signals on a pack with a different matrix)
++  simulate  <out.log> [--checksum N] [--cells 122]
++                                      write a synthetic log (for testing the tool and the firmware)
++  selftest                            run the built-in tests
++
++Examples
++  python3 vinfast_can_tool.py checksum can_log.txt
++  python3 vinfast_can_tool.py decode can_log.txt --csv bms.csv
++  python3 vinfast_can_tool.py uds can_log.txt
++"""
++
++import argparse
++import csv
++import math
++import re
++import statistics
++import sys
++from collections import defaultdict
++
++# --------------------------------------------------------------------------- bit helpers
++
++
++def get_be(data, start, length):
++    """Big-endian (Motorola, DBC @0) signal, start = MSB position, byte*8+bit numbering."""
++    value = 0
++    pos = start
++    for _ in range(length):
++        bit = (data[pos // 8] >> (pos % 8)) & 1
++        value = (value << 1) | bit
++        pos = pos + 15 if pos % 8 == 0 else pos - 1
++    return value
++
++
++def set_be(data, start, length, value):
++    pos = start
++    for i in range(length - 1, -1, -1):
++        bit = (value >> i) & 1
++        if bit:
++            data[pos // 8] |= 1 << (pos % 8)
++        else:
++            data[pos // 8] &= ~(1 << (pos % 8)) & 0xFF
++        pos = pos + 15 if pos % 8 == 0 else pos - 1
++
++
++def get_le(data, start, length):
++    value = 0
++    for i in range(length):
++        pos = start + i
++        value |= ((data[pos // 8] >> (pos % 8)) & 1) << i
++    return value
++
++
++# --------------------------------------------------------------------------- VinFast frames
++
++# id: (frame name, [(signal, start, length, scale, offset, unit)])
++SIGNALS = {
++    0x125: ("BMS_AllowDischargeCurr", [("AllowDischgCurr", 23, 16, 0.1, 0, "A"), ("AllowDischgCurrPeak", 39, 16, 0.1, 0, "A")]),
++    0x126: ("BMS_AllowChargeCurr", [("AllowChgCurr", 23, 16, 0.1, 0, "A"), ("AllowChgCurrPeak", 39, 16, 0.1, 0, "A")]),
++    0x174: ("BMS_CurMeas", [("PackCurrent", 23, 16, 0.1, -3276.8, "A")]),
++    0x176: ("BMS_HVMeas1", [("PackVoltage", 23, 16, 0.1, 0, "V"), ("LinkVoltage", 39, 16, 0.1, 0, "V")]),
++    0x177: ("BMS_HVMeas2", [("BusVoltage", 23, 16, 0.1, 0, "V"), ("FuseVoltage", 39, 16, 0.1, 0, "V")]),
++    0x205: ("BMS_VolMeas1", [("CellNumMin", 23, 8, 1, 0, ""), ("CellNumMax", 31, 8, 1, 0, ""),
++                             ("MinCellVol", 36, 13, 1, 0, "mV"), ("MaxCellVol", 52, 13, 1, 0, "mV")]),
++    0x206: ("BMS_VolMeas2", [("CellVolDiff", 20, 13, 1, 0, "mV")]),
++    0x209: ("BMS_PowerCont", [("MaxDischgPwr", 23, 12, 0.1, 0, "kW"), ("MaxChgPwr", 27, 12, 0.1, 0, "kW"),
++                              ("MaxDischgPwrPeak", 47, 12, 0.2, 0, "kW"), ("MaxChgPwrPeak", 51, 12, 0.2, 0, "kW")]),
++    0x214: ("BMS_Sts_0x214", [("DisplaySOC", 21, 10, 0.1, 0, "%")]),
++    0x215: ("BMS_Sts", [("BalanceOK", 12, 1, 1, 0, ""), ("Balancing", 13, 1, 1, 0, ""), ("IGN", 14, 1, 1, 0, ""),
++                        ("HWCrash", 15, 1, 1, 0, ""), ("HVIL", 17, 2, 1, 0, ""), ("HVOnOff", 19, 2, 1, 0, ""),
++                        ("ErrLevel", 23, 4, 1, 0, ""), ("SOC", 25, 10, 0.1, 0, "%"), ("SysState", 29, 4, 1, 0, ""),
++                        ("Insulation", 31, 2, 1, 0, ""), ("SOH", 47, 8, 0.5, 0, "%"), ("SOE", 55, 8, 0.5, 0, "%"),
++                        ("HVState", 63, 8, 1, 0, "")]),
++    0x216: ("BMS_ChgParamReq", [("RemainChargeTime", 21, 14, 1, 0, "min"), ("ChgVoltageReq", 37, 14, 0.1, 0, "V"),
++                                ("ChgCurrentReq", 55, 16, 0.1, 0, "A")]),
++    0x245: ("BMS_CellTemp", [("ProbeMax", 21, 6, 1, 0, ""), ("MinCellTemp", 31, 8, 1, -40, "C"),
++                             ("ProbeMin", 37, 6, 1, 0, ""), ("PackTemp", 47, 8, 1, -40, "C"),
++                             ("MaxCellTemp", 55, 8, 1, -40, "C")]),
++    0x249: ("BMS_Coolant", [("CoolantIn", 23, 8, 1, -40, "C"), ("CoolantOut", 31, 8, 1, -40, "C"),
++                            ("BDU1", 39, 8, 1, -40, "C"), ("BDU2", 47, 8, 1, -40, "C")]),
++    0x305: ("BMS_Insulation", [("InsuMonitoring", 15, 1, 1, 0, ""), ("InsuRes", 23, 16, 1, 0, "kOhm")]),
++    0x330: ("BMS_HistData", [("ContactorAging", 23, 8, 1, 0, "%")]),
++    0x332: ("BMS_PackInfo", [("PackEnergyNom", 23, 16, 0.1, 0, "kWh"), ("PackTemp2", 39, 8, 1, -40, "C")]),
++    0x375: ("BMS_Relay", [("MainPos", 18, 3, 1, 0, ""), ("PreChg", 21, 3, 1, 0, ""), ("TotalNeg", 26, 3, 1, 0, "")]),
++    0x455: ("BMS_ERROR", []),
++    0x493: ("BMS_WarnMsg", [("ThermalRunaway", 14, 1, 1, 0, "")]),
++    0x225: ("BMS_FaultMgr", []),
++    0x333: ("BMS_ECU_Info", [("SwType", 7, 8, 1, 0, ""), ("SwPhase", 15, 8, 1, 0, ""), ("SwVersion", 47, 8, 1, 0, "")]),
++    0x513: ("BMS_NM", []),
++    0x085: ("ACM_CRASH_INFO (VCU side)", []),
++    0x199: ("VCU_Sts1 (VCU side)", [("HVOnOffReq", 19, 2, 1, 0, "")]),
++    0x217: ("VCU_BMS_Information (VCU side)", []),
++    0x219: ("VCU_PTControl (VCU side)", [("ChargeAllow", 54, 1, 1, 0, "")]),
++    0x502: ("XGW_NM (gateway side)", []),
++    0x613: ("BMS_DiagResp", []),
++    0x693: ("BMS_DiagReq", []),
++}
++
++# Frames with checksum in byte 0 and counter in byte 1 low nibble.
++PROTECTED = [0x125, 0x126, 0x174, 0x176, 0x177, 0x205, 0x206, 0x209, 0x214, 0x215, 0x216, 0x225, 0x245, 0x249,
++             0x305, 0x330, 0x332, 0x375, 0x455, 0x493, 0x085, 0x199, 0x217, 0x219]
++
++# --------------------------------------------------------------------------- checksums (same order as firmware)
++
++
++def crc8(data, poly, init, xorout=0, reflected=False):
++    def refl(v):
++        return int("{:08b}".format(v)[::-1], 2)
++    crc = init
++    for b in data:
++        crc ^= refl(b) if reflected else b
++        for _ in range(8):
++            crc = ((crc << 1) ^ poly) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
++    if reflected:
++        crc = refl(crc)
++    return crc ^ xorout
++
++
++def _id_bytes(can_id):
++    return [can_id & 0xFF, (can_id >> 8) & 0xFF]
++
++
++BUILTIN = [
++    (1, "XOR byte 1-7", lambda i, d: _xor(d[1:])),
++    (2, "SUM byte 1-7", lambda i, d: sum(d[1:]) & 0xFF),
++    (3, "0xFF - SUM byte 1-7", lambda i, d: (0xFF - sum(d[1:])) & 0xFF),
++    (4, "CRC8 SAE-J1850 (AUTOSAR)", lambda i, d: crc8(d[1:], 0x1D, 0xFF, 0xFF)),
++    (5, "CRC8 0x1D init 0", lambda i, d: crc8(d[1:], 0x1D, 0x00, 0x00)),
++    (6, "CRC8H2F (AUTOSAR)", lambda i, d: crc8(d[1:], 0x2F, 0xFF, 0xFF)),
++    (7, "CRC8 SAE-J1850 + CAN ID", lambda i, d: crc8(_id_bytes(i) + list(d[1:]), 0x1D, 0xFF, 0xFF)),
++    (8, "CRC8H2F + CAN ID", lambda i, d: crc8(_id_bytes(i) + list(d[1:]), 0x2F, 0xFF, 0xFF)),
++    (9, "XOR + CAN ID", lambda i, d: _xor(_id_bytes(i) + list(d[1:]))),
++    (10, "SUM + CAN ID", lambda i, d: (sum(_id_bytes(i)) + sum(d[1:])) & 0xFF),
++]
++
++
++def _xor(values):
++    acc = 0
++    for v in values:
++        acc ^= v
++    return acc
++
++
++def custom_crc(params, can_id, data):
++    poly = (params >> 24) & 0xFF
++    init = (params >> 16) & 0xFF
++    xorout = (params >> 8) & 0xFF
++    msg = (_id_bytes(can_id) if params & 1 else []) + list(data[1:])
++    return crc8(msg, poly, init, xorout, bool(params & 2))
++
++
++def checksum_by_index(index, can_id, data, params=0):
++    if index == 11:
++        return custom_crc(params, can_id, data)
++    for n, _, fn in BUILTIN:
++        if n == index:
++            return fn(can_id, data)
++    raise ValueError(index)
++
++
++# --------------------------------------------------------------------------- log parsing
++
++RE_BE = re.compile(r"^\((\d+(?:\.\d+)?)\)\s+(RX|TX)(\d*)\s+([0-9A-Fa-f]+)\s+\[(\d+)\]\s*(.*)$")
++RE_CANDUMP_L = re.compile(r"^\((\d+(?:\.\d+)?)\)\s+(\S+)\s+([0-9A-Fa-f]+)#([0-9A-Fa-f]*)")
++RE_CANDUMP = re.compile(r"^\s*(?:\((\d+(?:\.\d+)?)\)\s+)?(\S+)\s+([0-9A-Fa-f]{1,8})\s+\[(\d+)\]\s+((?:[0-9A-Fa-f]{2}\s*)*)$")
++RE_PLAIN = re.compile(r"^\s*(?:0x)?([0-9A-Fa-f]{1,8})\s+((?:[0-9A-Fa-f]{2}\s*){1,8})$")
++
++
++class Frame:
++    __slots__ = ("t", "dir", "id", "data")
++
++    def __init__(self, t, direction, can_id, data):
++        self.t = t
++        self.dir = direction
++        self.id = can_id
++        self.data = data
++
++    def __repr__(self):
++        return "({:.3f}) {} {:03X} [{}] {}".format(self.t, self.dir, self.id, len(self.data),
++                                                   " ".join("%02X" % b for b in self.data))
++
++
++def _hexbytes(text):
++    return [int(x, 16) for x in text.split()] if text.strip() else []
++
++
++def parse_log(path):
++    frames = []
++    with open(path, "r", errors="replace") as fh:
++        first = fh.readline()
++        fh.seek(0)
++        if first.lower().startswith("time stamp") or ("," in first and "ID" in first.upper()):
++            reader = csv.reader(fh)
++            header = [h.strip().lower() for h in next(reader)]
++            idx_t = header.index("time stamp") if "time stamp" in header else 0
++            idx_id = header.index("id")
++            idx_len = header.index("len") if "len" in header else None
++            idx_dir = header.index("dir") if "dir" in header else None
++            d_cols = [i for i, h in enumerate(header) if re.fullmatch(r"d\d+", h)]
++            for row in reader:
++                if len(row) <= idx_id:
++                    continue
++                try:
++                    t = float(row[idx_t]) / (1e6 if float(row[idx_t]) > 1e9 else 1)
++                    can_id = int(row[idx_id], 16)
++                    n = int(row[idx_len]) if idx_len is not None else len(d_cols)
++                    data = [int(row[i], 16) for i in d_cols[:n]]
++                except (ValueError, IndexError):
++                    continue
++                direction = row[idx_dir].strip().upper() if idx_dir is not None else "RX"
++                frames.append(Frame(t, "TX" if direction.startswith("TX") else "RX", can_id, data))
++            return frames
++        for n, line in enumerate(fh):
++            line = line.strip()
++            if not line or line.startswith("#"):
++                continue
++            m = RE_BE.match(line)
++            if m:
++                frames.append(Frame(float(m.group(1)), m.group(2), int(m.group(4), 16), _hexbytes(m.group(6))))
++                continue
++            m = RE_CANDUMP_L.match(line)
++            if m:
++                payload = m.group(4)
++                frames.append(Frame(float(m.group(1)), "RX", int(m.group(3), 16),
++                                    [int(payload[i:i + 2], 16) for i in range(0, len(payload), 2)]))
++                continue
++            m = RE_CANDUMP.match(line)
++            if m:
++                frames.append(Frame(float(m.group(1) or n), "RX", int(m.group(3), 16), _hexbytes(m.group(5))))
++                continue
++            m = RE_PLAIN.match(line)
++            if m:
++                frames.append(Frame(float(n), "RX", int(m.group(1), 16), _hexbytes(m.group(2))))
++    return frames
++
++
++# --------------------------------------------------------------------------- commands
++
++
++def cmd_summary(frames, out=sys.stdout):
++    by_id = defaultdict(list)
++    for f in frames:
++        by_id[f.id].append(f)
++    print("{:>5}  {:>6}  {:>9}  {:>3}  {}".format("ID", "count", "cycle ms", "DLC", "VinFast name"), file=out)
++    known = 0
++    for can_id in sorted(by_id):
++        fl = by_id[can_id]
++        dts = [b.t - a.t for a, b in zip(fl, fl[1:]) if b.t > a.t]
++        cycle = statistics.median(dts) * 1000 if dts else float("nan")
++        name = SIGNALS.get(can_id, ("", []))[0]
++        known += 1 if name else 0
++        print("{:>5X}  {:>6}  {:>9.1f}  {:>3}  {}".format(can_id, len(fl), cycle, len(fl[-1].data), name), file=out)
++    print("\n{} IDs, {} of them known VinFast frames.".format(len(by_id), known), file=out)
++    if known < 5:
++        print("Few known IDs: wrong bus, or this pack uses another CAN matrix (try 'correlate').", file=out)
++    return by_id
++
++
++def decode_frame(f):
++    entry = SIGNALS.get(f.id)
++    if not entry or len(f.data) < 8:
++        return {}
++    out = {}
++    for name, start, length, scale, offset, unit in entry[1]:
++        raw = get_be(f.data, start, length)
++        out[name] = round(raw * scale + offset, 3)
++    return out
++
++
++def cmd_decode(frames, csv_path=None, out=sys.stdout):
++    stats = {}
++    state = {}
++    rows = []
++    for f in frames:
++        values = decode_frame(f)
++        if not values:
++            continue
++        for k, v in values.items():
++            s = stats.setdefault(k, [v, v, v, v])  # first, last, min, max
++            s[1] = v
++            s[2] = min(s[2], v)
++            s[3] = max(s[3], v)
++        state.update(values)
++        if csv_path and f.id == 0x215:  # one row per status frame (50 ms)
++            rows.append(dict(state, time=round(f.t, 3)))
++    units = {name: unit for _, (_, sigs) in SIGNALS.items() for name, _, _, _, _, unit in sigs}
++    print("{:<20} {:>10} {:>10} {:>10} {:>10}  unit".format("signal", "first", "last", "min", "max"), file=out)
++    for k in sorted(stats):
++        a = stats[k]
++        print("{:<20} {:>10} {:>10} {:>10} {:>10}  {}".format(k, a[0], a[1], a[2], a[3], units.get(k, "")), file=out)
++    if not stats:
++        print("No known VinFast BMS frames in this log.", file=out)
++    if csv_path and rows:
++        keys = ["time"] + sorted({k for r in rows for k in r if k != "time"})
++        with open(csv_path, "w", newline="") as fh:
++            w = csv.DictWriter(fh, fieldnames=keys)
++            w.writeheader()
++            w.writerows(rows)
++        print("\nWrote {} rows to {}".format(len(rows), csv_path), file=out)
++    return stats
++
++
++def _protected_frames(frames, bms_only=True):
++    ids = [i for i in PROTECTED if not bms_only or i not in (0x085, 0x199, 0x217, 0x219)]
++    return [f for f in frames if f.id in ids and len(f.data) == 8]
++
++
++def check_counters(frames):
++    by_id = defaultdict(list)
++    for f in frames:
++        by_id[f.id].append(f.data[1] & 0x0F)
++    good = total = 0
++    for can_id, seq in by_id.items():
++        for a, b in zip(seq, seq[1:]):
++            total += 1
++            good += 1 if b == (a + 1) % 15 or (a == 14 and b == 0) else 0
++    return good, total
++
++
++def search_crc(frames):
++    """Exhaustive CRC8 search. Because CRC is linear, init and xorout fold into one constant
++    per message length: observed = crc(poly, init=0, msg) ^ C. So it suffices to try every
++    polynomial x reflected x with/without CAN ID and check that C is constant."""
++    results = []
++    for with_id in (False, True):
++        for reflected in (False, True):
++            for poly in range(1, 256):
++                const = None
++                ok = True
++                for f in frames:
++                    msg = (_id_bytes(f.id) if with_id else []) + list(f.data[1:])
++                    c = crc8(msg, poly, 0, 0, reflected) ^ f.data[0]
++                    if const is None:
++                        const = c
++                    elif c != const:
++                        ok = False
++                        break
++                if ok and const is not None:
++                    params = (poly << 24) | (0 << 16) | (const << 8) | (1 if with_id else 0) | (2 if reflected else 0)
++                    results.append(params)
++    return results
++
++
++def cmd_checksum(frames, out=sys.stdout):
++    pf = _protected_frames(frames)
++    if len(pf) < 10:
++        print("Not enough protected BMS frames (need 10+, found {}).".format(len(pf)), file=out)
++        return None
++    good, total = check_counters(pf)
++    print("Rolling counter (byte 1 bits 0-3): {}/{} steps consistent".format(good, total), file=out)
++    matches = []
++    for n, name, fn in BUILTIN:
++        hit = sum(1 for f in pf if fn(f.id, f.data) == f.data[0])
++        if hit == len(pf):
++            matches.append((n, name))
++        elif hit > len(pf) * 0.5:
++            print("  {:<28} matches {}/{} frames".format(name, hit, len(pf)), file=out)
++    if matches:
++        for n, name in matches:
++            print("FOUND: {}  -> setting 'Frame checksum' = {} (or leave on auto)".format(name, n), file=out)
++        return ("builtin", matches[0][0])
++    print("No built-in algorithm fits. Searching all CRC8 polynomials...", file=out)
++    found = search_crc(pf)
++    if found:
++        for p in found[:5]:
++            print("FOUND: CRC8 poly 0x{:02X} {}{} -> 'Frame checksum' = CRC8 tu dat, "
++                  "'Custom CRC8 parameters' = {:08X}".format(
++                      (p >> 24) & 0xFF, "with CAN ID " if p & 1 else "", "reflected" if p & 2 else "", p), file=out)
++        return ("custom", found[0])
++    print("No CRC8 fits either. The checksum may cover other bytes or use a per-message secret.", file=out)
++    return None
++
++
++def _isotp_messages(frames, rx_id=0x613):
++    """Reassemble ISO-TP messages on rx_id. Yields (t, payload)."""
++    buf = None
++    need = 0
++    for f in frames:
++        if f.id != rx_id or not f.data:
++            continue
++        pci = f.data[0] >> 4
++        if pci == 0:  # single
++            n = f.data[0] & 0x0F
++            yield f.t, list(f.data[1:1 + n])
++        elif pci == 1:  # first
++            need = ((f.data[0] & 0x0F) << 8) | f.data[1]
++            buf = list(f.data[2:8])
++        elif pci == 2 and buf is not None:  # consecutive
++            buf.extend(f.data[1:8])
++            if len(buf) >= need:
++                yield f.t, buf[:need]
++                buf = None
++
++
++def looks_like_cells(payload):
++    if len(payload) < 8 or len(payload) % 2:
++        return False
++    words = [(payload[i] << 8) | payload[i + 1] for i in range(0, len(payload), 2)]
++    ok = sum(1 for w in words if 2000 <= w <= 4500 or 20000 <= w <= 45000)
++    return ok * 10 >= len(words) * 9
++
++
++def cmd_uds(frames, out=sys.stdout):
++    found = {}
++    for t, msg in _isotp_messages(frames):
++        if len(msg) >= 3 and msg[0] == 0x62:
++            did = (msg[1] << 8) | msg[2]
++            found[did] = msg[3:]
++    if not found:
++        print("No positive UDS 0x22 answers from 0x613 in this log.", file=out)
++        return {}
++    cell_dids = []
++    print("{:>6} {:>6}  {}".format("DID", "bytes", "content"), file=out)
++    for did in sorted(found):
++        p = found[did]
++        cells = looks_like_cells(p)
++        if cells:
++            cell_dids.append(did)
++            words = [(p[i] << 8) | p[i + 1] for i in range(0, len(p), 2)]
++            desc = "CELL VOLTAGES? {} values, {}..{}".format(len(words), min(words), max(words))
++        elif all(32 <= b < 127 for b in p) and p:
++            desc = "text: " + bytes(p).decode("ascii")
++        else:
++            desc = " ".join("%02X" % b for b in p[:24]) + (" ..." if len(p) > 24 else "")
++        print("{:>6X} {:>6}  {}".format(did, len(p), desc), file=out)
++    if cell_dids:
++        total = sum(len(found[d]) // 2 for d in cell_dids)
++        print("\nPut this in 'Cell voltage DIDs': {}   ({} cells)".format(
++            ",".join("%04X" % d for d in cell_dids), total), file=out)
++    return found
++
++
++def _pearson(xs, ys):
++    n = len(xs)
++    if n < 5:
++        return 0.0
++    mx, my = sum(xs) / n, sum(ys) / n
++    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
++    sxx = sum((x - mx) ** 2 for x in xs)
++    syy = sum((y - my) ** 2 for y in ys)
++    if sxx == 0 or syy == 0:
++        return 0.0
++    return sxy / math.sqrt(sxx * syy)
++
++
++def cmd_correlate(frames, target, out=sys.stdout, top=15):
++    tid, tstart, tlen = [int(x, 16) if i == 0 else int(x) for i, x in enumerate(target.split(":"))]
++    ref = [(f.t, get_be(f.data, tstart, tlen)) for f in frames if f.id == tid and len(f.data) == 8]
++    if len(ref) < 5:
++        print("Target frame {:03X} not found often enough.".format(tid), file=out)
++        return []
++
++    def ref_at(t):
++        lo, hi = 0, len(ref) - 1
++        while lo < hi:
++            mid = (lo + hi + 1) // 2
++            if ref[mid][0] <= t:
++                lo = mid
++            else:
++                hi = mid - 1
++        return ref[lo][1]
++
++    by_id = defaultdict(list)
++    for f in frames:
++        if len(f.data) == 8 and f.id != tid:
++            by_id[f.id].append(f)
++    scores = []
++    for can_id, fl in by_id.items():
++        ys = [ref_at(f.t) for f in fl]
++        for byte in range(8):
++            for kind, length in (("u8", 8), ("be16", 16), ("le16", 16)):
++                if length == 16 and byte > 6:
++                    continue
++                if kind == "u8":
++                    xs = [f.data[byte] for f in fl]
++                elif kind == "be16":
++                    xs = [(f.data[byte] << 8) | f.data[byte + 1] for f in fl]
++                else:
++                    xs = [f.data[byte] | (f.data[byte + 1] << 8) for f in fl]
++                if len(set(xs)) < 3:
++                    continue
++                r = _pearson(xs, ys)
++                scores.append((abs(r), r, can_id, byte, kind))
++    scores.sort(reverse=True)
++    print("{:>5} {:>5} {:>6} {:>7}".format("ID", "byte", "type", "r"), file=out)
++    for a, r, can_id, byte, kind in scores[:top]:
++        print("{:>5X} {:>5} {:>6} {:>7.3f}".format(can_id, byte, kind, r), file=out)
++    return scores[:top]
++
++
++# --------------------------------------------------------------------------- simulate
++
++
++def simulate(path, checksum_index=4, cells=122, seconds=5.0, params=0, nmc=False):
++    import random
++    rnd = random.Random(1)
++    lines = ["# synthetic VinFast BMS log, checksum {}, {} cells".format(checksum_index, cells)]
++    counters = defaultdict(int)
++    cell_mv = [(3600 if nmc else 3300) + rnd.randint(0, 40) for _ in range(cells)]
++
++    def frame(can_id, fill):
++        d = [0] * 8
++        fill(d)
++        set_be(d, 11, 4, counters[can_id])
++        counters[can_id] = (counters[can_id] + 1) % 15
++        d[0] = checksum_by_index(checksum_index, can_id, d, params)
++        return d
++
++    t = 0.0
++    step = 0.02
++    soc = 600
++    while t < seconds:
++        pack = sum(cell_mv) // 100
++        cur = 32768 - 120  # charging 12 A (BMS + = discharge)
++        out = []
++        out.append((0x174, frame(0x174, lambda d: set_be(d, 23, 16, cur))))
++        out.append((0x205, frame(0x205, lambda d: (set_be(d, 23, 8, 1 + cell_mv.index(min(cell_mv))),
++                                                   set_be(d, 31, 8, 1 + cell_mv.index(max(cell_mv))),
++                                                   set_be(d, 36, 13, min(cell_mv)), set_be(d, 52, 13, max(cell_mv))))))
++        out.append((0x126, frame(0x126, lambda d: set_be(d, 23, 16, 600))))
++        out.append((0x125, frame(0x125, lambda d: set_be(d, 23, 16, 1500))))
++        if round(t / step) % 3 == 0:
++            out.append((0x176, frame(0x176, lambda d: (set_be(d, 23, 16, pack), set_be(d, 39, 16, pack)))))
++            out.append((0x215, frame(0x215, lambda d: (set_be(d, 12, 1, 1), set_be(d, 19, 2, 2), set_be(d, 25, 10, soc),
++                                                       set_be(d, 29, 4, 2), set_be(d, 47, 8, 177),
++                                                       set_be(d, 55, 8, 120)))))
++        for can_id, d in out:
++            lines.append("({:.3f}) RX1 {:x} [8] {}".format(t, can_id, " ".join("%02x" % b for b in d)))
++        t += step
++        if rnd.random() < 0.05:
++            i = rnd.randrange(cells)
++            cell_mv[i] += 1
++    # one UDS answer: two DIDs with half the cells each
++    half = cells // 2
++    for did, chunk in ((0xD101, cell_mv[:half]), (0xD102, cell_mv[half:])):
++        payload = [0x62, did >> 8, did & 0xFF] + [b for mv in chunk for b in (mv >> 8, mv & 0xFF)]
++        lines.append("({:.3f}) TX1 693 [8] 03 22 {:02x} {:02x} 00 00 00 00".format(t, did >> 8, did & 0xFF))
++        n = len(payload)
++        first = [0x10 | (n >> 8), n & 0xFF] + payload[:6]
++        lines.append("({:.3f}) RX1 613 [8] {}".format(t, " ".join("%02x" % b for b in first)))
++        rest = payload[6:]
++        sn = 1
++        while rest:
++            chunk_b = rest[:7]
++            rest = rest[7:]
++            d = [0x20 | (sn & 0x0F)] + chunk_b + [0xAA] * (7 - len(chunk_b))
++            lines.append("({:.3f}) RX1 613 [8] {}".format(t, " ".join("%02x" % b for b in d)))
++            sn += 1
++    with open(path, "w") as fh:
++        fh.write("\n".join(lines) + "\n")
++    return path
++
++
++# --------------------------------------------------------------------------- self test
++
++
++def selftest():
++    import io
++    import os
++    import tempfile
++    tmp = tempfile.mkdtemp()
++    # bit helpers
++    d = [0] * 8
++    set_be(d, 52, 13, 3527)
++    assert get_be(d, 52, 13) == 3527
++    set_be(d, 54, 1, 1)
++    assert d[6] & 0x40
++    # every built-in is found
++    for idx in range(1, 11):
++        p = simulate(os.path.join(tmp, "s%d.log" % idx), checksum_index=idx, seconds=2)
++        res = cmd_checksum(parse_log(p), out=io.StringIO())
++        assert res and res[0] == "builtin", (idx, res)
++        # some algorithms coincide on this data; the found one must reproduce every frame
++        pf = _protected_frames(parse_log(p))
++        assert all(checksum_by_index(res[1], f.id, f.data) == f.data[0] for f in pf), idx
++    # an unusual CRC is found by the exhaustive search
++    params = (0x9B << 24) | (0x42 << 16) | (0x5A << 8) | 0x03
++    p = simulate(os.path.join(tmp, "c.log"), checksum_index=11, params=params, seconds=2)
++    res = cmd_checksum(parse_log(p), out=io.StringIO())
++    assert res and res[0] == "custom", res
++    pf = _protected_frames(parse_log(p))
++    assert all(custom_crc(res[1], f.id, f.data) == f.data[0] for f in pf)
++    # decode and uds
++    frames = parse_log(simulate(os.path.join(tmp, "d.log"), seconds=1))
++    st = cmd_decode(frames, csv_path=os.path.join(tmp, "d.csv"), out=io.StringIO())
++    assert st["SOC"][0] == 60.0 and st["PackCurrent"][0] == -12.0 and st["SOH"][0] == 88.5
++    found = cmd_uds(frames, out=io.StringIO())
++    assert set(found) == {0xD101, 0xD102} and looks_like_cells(found[0xD101])
++    # correlate finds the pack voltage again inside 0x176
++    sc = cmd_correlate(frames, "205:52:13", out=io.StringIO())
++    assert sc
++    # other log formats
++    pl = os.path.join(tmp, "candump.log")
++    with open(pl, "w") as fh:
++        fh.write("(1600000000.000100) can0 215#0102030405060708\n  can0  215   [8]  01 02 03 04 05 06 07 08\n")
++    assert len(parse_log(pl)) == 2
++    print("selftest OK")
++
++
++# --------------------------------------------------------------------------- main
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    sub = ap.add_subparsers(dest="cmd", required=True)
++    for name in ("summary", "checksum", "uds"):
++        s = sub.add_parser(name)
++        s.add_argument("log")
++    s = sub.add_parser("decode")
++    s.add_argument("log")
++    s.add_argument("--csv")
++    s = sub.add_parser("correlate")
++    s.add_argument("log")
++    s.add_argument("--target", required=True, help="ID:START:LEN of a known big-endian signal, e.g. 176:23:16")
++    s = sub.add_parser("simulate")
++    s.add_argument("out")
++    s.add_argument("--checksum", type=int, default=4)
++    s.add_argument("--cells", type=int, default=122)
++    s.add_argument("--seconds", type=float, default=5)
++    sub.add_parser("selftest")
++    a = ap.parse_args(argv)
++
++    if a.cmd == "selftest":
++        selftest()
++        return 0
++    if a.cmd == "simulate":
++        print(simulate(a.out, a.checksum, a.cells, a.seconds))
++        return 0
++    frames = parse_log(a.log)
++    print("{} frames read from {}\n".format(len(frames), a.log))
++    if a.cmd == "summary":
++        cmd_summary(frames)
++    elif a.cmd == "decode":
++        cmd_decode(frames, a.csv)
++    elif a.cmd == "checksum":
++        cmd_checksum(frames)
++    elif a.cmd == "uds":
++        cmd_uds(frames)
++    elif a.cmd == "correlate":
++        cmd_correlate(frames, a.target)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+
+
+From abae7e81972bbaf092aa8bec325dad07c06165b7 Mon Sep 17 00:00:00 2001
+From: INSOLAR <dev@insolar.vn>
+Date: Mon, 30 Nov 2026 07:07:35 +0700
+Subject: [PATCH 2/4] Web UI: INSOLAR blue/white theme
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018GMiH4SSK4qzd8GSFF3ZXS
+---
+ Software/src/devboard/webserver/index_html.h  | 56 ++++++++++++++++++-
+ Software/src/devboard/webserver/webserver.cpp |  4 +-
+ 2 files changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/Software/src/devboard/webserver/index_html.h b/Software/src/devboard/webserver/index_html.h
+index 794e82b..50c92c8 100644
+--- a/Software/src/devboard/webserver/index_html.h
++++ b/Software/src/devboard/webserver/index_html.h
+@@ -4,14 +4,16 @@
+ // The icon itself is served from /favicon.svg (webserver.cpp) with a long
+ // cache lifetime, so every page carries only this link tag. Small-flash
+ // devices omit the icon entirely.
++#define INDEX_HTML_NAV_LINK_EARLY "<link rel=stylesheet href=/nav.css>"
++
+ #ifndef SMALL_FLASH_DEVICE
+ #define INDEX_HTML_FAVICON_LINK "<link rel=\"icon\" href=\"/favicon.svg\">"
+ #else
+ #define INDEX_HTML_FAVICON_LINK ""
+ #endif  // SMALL_FLASH_DEVICE
+ 
+-#define INDEX_HTML_HEADER                                                                                                           \
+-  R"rawliteral(<!doctype html><html><head><meta charset="utf-8"><title>Battery Emulator</title>)rawliteral" INDEX_HTML_FAVICON_LINK \
++#define INDEX_HTML_HEADER                                                                                                                                \
++  R"rawliteral(<!doctype html><html><head><meta charset="utf-8"><title>INSOLAR BMS</title>)rawliteral" INDEX_HTML_FAVICON_LINK INDEX_HTML_NAV_LINK_EARLY \
+   R"rawliteral(<meta content="width=device-width"name=viewport><style>html{font-family:Arial;display:inline-block;text-align:center}h2{font-size:3rem}body{max-width:800px;margin:0 auto}</style><body>)rawliteral"
+ #define INDEX_HTML_FOOTER R"rawliteral(</body></html>)rawliteral";
+ 
+@@ -37,6 +39,56 @@
+   ".subnav{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin:0;padding:10px 0 20px}"       \
+   ".subnav button{box-sizing:border-box;height:36px;margin:0;padding:0 20px;font:13.33px Arial,sans-serif;" \
+   "line-height:1}"
++// INSOLAR theme: clean blue on white. One stylesheet, served with the navigation rules as
++// /nav.css and linked from every page header, that recolours the original dark pages. Every rule
++// is !important so it wins over the pages' own style blocks and inline styles without touching
++// them; the inline-style selectors match the exact text the pages write. Colours are variables,
++// so the whole palette changes in the :root line.
++#define INDEX_HTML_THEME_CSS                                                                                      \
++  ":root{--b:#1565c0;--bd:#0d47a1;--bl:#e8f1fc;--bg:#f3f6fa;--c:#fff;--t:#1d2b3a;--m:#5b6b7c;--l:#d9e2ec;"        \
++  "--ok:#2e7d32;--w:#b26a00;--wl:#fff6e0;--e:#c62828;--el:#fdecea}"                                               \
++  "html,body{background:var(--bg)!important;color:var(--t)!important;"                                            \
++  "font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif!important}"                                       \
++  "body{max-width:960px!important;padding:0 12px 24px!important;box-sizing:border-box}"                           \
++  "body:before{content:'INSOLAR';display:block;margin:0 -12px 14px;padding:12px 18px;text-align:left;"            \
++  "font:800 18px/1.2 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;letter-spacing:2px;color:#fff;"             \
++  "background:linear-gradient(90deg,var(--bd),var(--b) 60%,#1e88e5);box-shadow:0 2px 8px rgba(13,71,161,.25)}"    \
++  "body:after{content:'INSOLAR Vi\\1EC7 t Nam \\B7  d\\1EF1 a tr\\EA n Battery-Emulator "                         \
++  "(GPL-3.0)';display:block;margin-top:20px;"                                                                     \
++  "font-size:12px;color:var(--m)}"                                                                                \
++  "h2,h3{color:var(--bd)!important}h2 a{color:var(--bd)!important;text-decoration:none}"                          \
++  "a{color:var(--b)}"                                                                                             \
++  "[style*='color: white'],[style*='color:white'],[style*='color:#fff'],[style*='color: #fff'],"                  \
++  ".active,.settings-card h3{color:var(--t)!important}"                                                           \
++  "[style*='color: #F5CC00'],[style*='color:#F5CC00']{color:var(--w)!important}"                                  \
++  "[style*='color: red'],[style*='color:red'],.inactiveSoc,.lv{color:var(--e)!important}"                         \
++  "[style*='color: green']{color:var(--ok)!important}[style*='color: orange']{color:var(--w)!important}"          \
++  "[style*='border-radius: 50px'],[style*='border-radius:50px'],.settings-card,.battery-panel,.event{"            \
++  "background:var(--c)!important;color:var(--t)!important;border:1px solid var(--l)!important;"                   \
++  "border-radius:12px!important;box-shadow:0 1px 3px rgba(16,42,67,.08)!important}"                               \
++  "[style*='background-color: #2D3F2F']{border-left:5px solid var(--ok)!important}"                               \
++  "[style*='background-color: #F5CC00']{background:var(--wl)!important;border-left:5px solid var(--w)!important}" \
++  "[style*='background-color: #A70107']{background:var(--el)!important;border-left:5px solid var(--e)!important}" \
++  "[style*='background-color: #2B35AF']{background:var(--bl)!important;border-left:5px solid var(--b)!important}" \
++  "[style*='background-color: #FF6E00']{border-left:5px solid #ef6c00!important}"                                 \
++  "[style*='rgba(255, 255, 255, 0.05)']{color:rgba(13,71,161,.05)!important}"                                     \
++  "button,.battery-tab{background:var(--b)!important;color:#fff!important;border:0!important;"                    \
++  "border-radius:8px!important;font-weight:600;box-shadow:0 1px 2px rgba(13,71,161,.2)}"                          \
++  "button[style],button[style] *{color:#fff!important}.settings-card h3{border-color:var(--l)!important}"         \
++  "button:hover,.battery-tab:hover{background:var(--bd)!important}"                                               \
++  ".subnav button:first-child,button[onclick*='location.href=\\'/\\'']{background:var(--c)!important;"            \
++  "color:var(--b)!important;border:1px solid var(--b)!important}"                                                 \
++  ".battery-tab[aria-current=page]{background:var(--bd)!important;outline:2px solid #90caf9!important}"           \
++  "button[style*='background:red'],button[onclick*='estop'],button[onclick*='askReboot']{background:var(--e)!"    \
++  "important}"                                                                                                    \
++  "input,select,textarea{background:#fff!important;color:var(--t)!important;border:1px solid var(--l)!important;" \
++  "border-radius:6px!important;padding:5px 7px}"                                                                  \
++  "input:focus,select:focus,textarea:focus{outline:2px solid #90caf9!important;border-color:var(--b)!important}"  \
++  "input[type=checkbox]{accent-color:var(--b);width:auto}"                                                        \
++  "table{border-collapse:collapse}th{background:var(--bl);color:var(--bd)}td,th{border-color:var(--l)!important}" \
++  ".event:nth-child(even){background:#f7f9fc!important}.bar{border-color:#fff!important}"                         \
++  "#graph{background:#fff;border-color:var(--l)!important}"
++
+ #define INDEX_HTML_NAV_LINK "<link rel=stylesheet href=/nav.css>"
+ #define INDEX_HTML_NAV_START "<div class=subnav><button onclick=\"location.href='/'\">Back to main page</button>"
+ #define INDEX_HTML_NAV_END "</div>"
+diff --git a/Software/src/devboard/webserver/webserver.cpp b/Software/src/devboard/webserver/webserver.cpp
+index b641c66..480b40a 100644
+--- a/Software/src/devboard/webserver/webserver.cpp
++++ b/Software/src/devboard/webserver/webserver.cpp
+@@ -398,7 +398,7 @@ void init_webserver() {
+   // The look of the navigation row and buttons shared by the sub pages (INDEX_HTML_NAV_LINK in
+   // index_html.h). One copy here instead of one in every page, cached by the browser.
+   def_route_with_auth("/nav.css", server, HTTP_GET, [](AsyncWebServerRequest* request) {
+-    static const char nav_css[] PROGMEM = INDEX_HTML_NAV_CSS;
++    static const char nav_css[] PROGMEM = INDEX_HTML_NAV_CSS INDEX_HTML_THEME_CSS;
+     AsyncWebServerResponse* response =
+         request->beginResponse(200, "text/css", reinterpret_cast<const uint8_t*>(nav_css), sizeof(nav_css) - 1);
+     response->addHeader("Cache-Control", "max-age=3600");
+@@ -2130,7 +2130,7 @@ h2{font-size:1.2em;margin:.3em 0 .5em}
+ h4{margin:.6em 0;line-height:1.2}
+ #live{cursor:pointer;transition:opacity .2s;-webkit-tap-highlight-color:transparent}
+ </style>
+-<h2><a href='https://dalathegreat.github.io/Battery-Emulator-Wiki/' target='_blank' rel='noopener' style='color:inherit'>Battery Emulator</a></h2>
++<h2><a href='https://dalathegreat.github.io/Battery-Emulator-Wiki/' target='_blank' rel='noopener' style='color:inherit'>INSOLAR BMS</a></h2>
+ <div id='bxUpd' style='text-align:center'></div><h4 id='note' hidden style='color:#F5CC00'></h4><div id='live'>)html";
+ 
+ static const char main_page_buttons[] =
+-- 
+2.43.0
+
+
+From 3d6ae3f6417ce9bc084a27b34f39aef515febb3d Mon Sep 17 00:00:00 2001
+From: INSOLAR <dev@insolar.vn>
+Date: Mon, 30 Nov 2026 08:00:54 +0700
+Subject: [PATCH 3/4] INSOLAR dashboard with live gauges as landing page
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018GMiH4SSK4qzd8GSFF3ZXS
+---
+ .../src/devboard/webserver/insolar_dash.cpp   |  81 ++++++
+ .../src/devboard/webserver/insolar_dash.h     |  12 +
+ .../devboard/webserver/insolar_dash_html.h    | 250 ++++++++++++++++++
+ Software/src/devboard/webserver/webserver.cpp |  16 ++
+ 4 files changed, 359 insertions(+)
+ create mode 100644 Software/src/devboard/webserver/insolar_dash.cpp
+ create mode 100644 Software/src/devboard/webserver/insolar_dash.h
+ create mode 100644 Software/src/devboard/webserver/insolar_dash_html.h
+
+diff --git a/Software/src/devboard/webserver/insolar_dash.cpp b/Software/src/devboard/webserver/insolar_dash.cpp
+new file mode 100644
+index 0000000..32af4a0
+--- /dev/null
++++ b/Software/src/devboard/webserver/insolar_dash.cpp
+@@ -0,0 +1,81 @@
++#include "insolar_dash.h"
++#include "../../datalayer/datalayer.h"
++#include "../../inverter/INVERTERS.h"
++#include "../../lib/ESP32Async-ESPAsyncWebServer/src/ESPAsyncWebServer.h"
++#include "../hal/hal.h"
++#include "../utils/events.h"
++#include "../utils/millis64.h"
++extern const char* version_number;  // defined in Software.cpp
++#include "insolar_dash_html.h"
++
++// Everything the dashboard shows, in one small JSON object. Short keys keep it light: the page
++// asks for it every two seconds.
++void send_insolar_data(AsyncWebServerRequest* request) {
++  const auto& ag = datalayer.aggregate;
++  const auto& bs = datalayer.battery.status;
++  const auto& bi = datalayer.battery.info;
++
++  String j;
++  j.reserve(1600);
++  char b[96];
++  j += "{";
++  snprintf(b, sizeof(b), "\"soc\":%u,\"rsoc\":%u,\"soh\":%u,\"sohok\":%d,", ag.reported_soc, ag.real_soc, ag.soh_pptt,
++           ag.soh_available ? 1 : 0);
++  j += b;
++  snprintf(b, sizeof(b), "\"v\":%u,\"a\":%d,\"p\":%ld,", ag.voltage_dV, ag.current_dA, (long)ag.active_power_W);
++  j += b;
++  snprintf(b, sizeof(b), "\"chg\":%lu,\"dis\":%lu,", (unsigned long)ag.max_charge_power_W,
++           (unsigned long)ag.max_discharge_power_W);
++  j += b;
++  snprintf(b, sizeof(b), "\"cmin\":%u,\"cmax\":%u,\"tmin\":%d,\"tmax\":%d,", ag.cell_min_voltage_mV,
++           ag.cell_max_voltage_mV, ag.temperature_min_dC, ag.temperature_max_dC);
++  j += b;
++  snprintf(b, sizeof(b), "\"cap\":%lu,\"rem\":%lu,\"in\":%ld,\"out\":%ld,",
++           (unsigned long)ag.reported_total_capacity_Wh, (unsigned long)ag.reported_remaining_capacity_Wh,
++           (long)ag.total_charged_battery_Wh, (long)ag.total_discharged_battery_Wh);
++  j += b;
++  snprintf(b, sizeof(b), "\"ins\":%ld,\"bms\":%d,\"st\":%d,\"up\":%lu,",
++           bs.insulation_resistance_available ? (long)bs.insulation_resistance_kOhm : -1L, (int)bs.real_bms_status,
++           (int)get_emulator_status(), (unsigned long)(millis64() / 1000));
++  j += b;
++  snprintf(b, sizeof(b), "\"vmax\":%u,\"vmin\":%u,\"lfp\":%d,", ag.max_design_voltage_dV, ag.min_design_voltage_dV,
++           bi.chemistry == battery_chemistry_enum::LFP ? 1 : 0);
++  j += b;
++
++  // Names are plain ASCII from the firmware itself, but escape quotes and backslashes anyway.
++  auto add_str = [&](const char* key, const char* value) {
++    j += "\"";
++    j += key;
++    j += "\":\"";
++    for (const char* c = value; c && *c; c++) {
++      if (*c == '"' || *c == '\\')
++        j += '\\';
++      if ((uint8_t)*c >= 0x20)
++        j += *c;
++    }
++    j += "\",";
++  };
++  add_str("bat", datalayer.system.info.battery_protocol);
++  add_str("inv", inverter ? inverter->name() : "");
++  add_str("hw", esp32hal ? esp32hal->name() : "");
++  add_str("fw", version_number);
++
++  j += "\"cells\":[";
++  const uint16_t n = bi.number_of_cells <= MAX_AMOUNT_CELLS ? bi.number_of_cells : MAX_AMOUNT_CELLS;
++  for (uint16_t i = 0; i < n; i++) {
++    if (i)
++      j += ',';
++    j += String(bs.cell_voltages_mV[i]);
++  }
++  j += "]}";
++
++  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", j);
++  response->addHeader("Cache-Control", "no-store");
++  request->send(response);
++}
++
++void send_insolar_dashboard(AsyncWebServerRequest* request) {
++  AsyncWebServerResponse* response = request->beginResponse(
++      200, "text/html", reinterpret_cast<const uint8_t*>(INSOLAR_DASH_HTML), sizeof(INSOLAR_DASH_HTML) - 1);
++  request->send(response);
++}
+diff --git a/Software/src/devboard/webserver/insolar_dash.h b/Software/src/devboard/webserver/insolar_dash.h
+new file mode 100644
+index 0000000..582967d
+--- /dev/null
++++ b/Software/src/devboard/webserver/insolar_dash.h
+@@ -0,0 +1,12 @@
++#ifndef INSOLAR_DASH_H
++#define INSOLAR_DASH_H
++
++// INSOLAR dashboard: the landing page ("/") and its data feed ("/insolar.json").
++// The original main page stays available at "/classic".
++
++class AsyncWebServerRequest;
++
++void send_insolar_dashboard(AsyncWebServerRequest* request);
++void send_insolar_data(AsyncWebServerRequest* request);
++
++#endif
+diff --git a/Software/src/devboard/webserver/insolar_dash_html.h b/Software/src/devboard/webserver/insolar_dash_html.h
+new file mode 100644
+index 0000000..521557a
+--- /dev/null
++++ b/Software/src/devboard/webserver/insolar_dash_html.h
+@@ -0,0 +1,250 @@
++#ifndef INSOLAR_DASH_HTML_H
++#define INSOLAR_DASH_HTML_H
++
++// The INSOLAR dashboard page. Self-contained (no fonts or scripts from the internet: the
++// emulator is often reached on its own Wi-Fi). Data comes from /insolar.json every 2 s; the
++// gauges ease towards each new reading so the needles move instead of jumping.
++static const char INSOLAR_DASH_HTML[] = R"INSDASH(<!doctype html><html lang=vi><head><meta charset=utf-8>
++<meta name=viewport content="width=device-width,initial-scale=1"><title>INSOLAR BMS</title>
++<link rel=icon href=/favicon.svg>
++<style>
++:root{--ink:#0b2545;--blue:#1257c6;--sky:#4aa3f0;--paper:#f4f7fb;--line:#dde5ef;--mut:#6a7b90;
++--amber:#e0912a;--red:#d64545;--green:#23996a;--card:#fff}
++*{box-sizing:border-box}
++html{background:var(--paper)}
++body{margin:0;color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;
++font-variant-numeric:tabular-nums}
++.num,.big{font-family:Bahnschrift,"DIN Alternate","Roboto Condensed","Arial Narrow",sans-serif;font-stretch:condensed}
++a{color:inherit}
++header{background:linear-gradient(115deg,#061a36 0%,#0b2f66 55%,#1257c6 100%);color:#fff}
++.bar{max-width:1240px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
++.logo{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.14em;font-size:17px}
++.logo small{font-weight:500;letter-spacing:0;opacity:.7;font-size:13px}
++.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:99px;
++background:rgba(255,255,255,.1);font-size:13px;border:1px solid rgba(255,255,255,.18)}
++.dot{width:8px;height:8px;border-radius:50%;background:#7c8aa0}
++.ok .dot{background:#3ee08f;box-shadow:0 0 0 4px rgba(62,224,143,.18)}
++.warn .dot{background:#ffbf47}.err .dot{background:#ff6b6b}
++.sp{flex:1}
++.upd{font-size:12px;opacity:.7}
++nav{max-width:1240px;margin:0 auto;padding:0 12px;display:flex;gap:2px;overflow-x:auto}
++nav a{padding:10px 12px 12px;font-size:14px;text-decoration:none;color:rgba(255,255,255,.72);white-space:nowrap;
++border-bottom:3px solid transparent}
++nav a:hover,nav a:focus-visible{color:#fff}
++nav a[aria-current]{color:#fff;border-color:#7cc4ff}
++main{max-width:1240px;margin:0 auto;padding:22px 20px 40px}
++.dials{display:grid;grid-template-columns:1.25fr 1fr 1fr 1fr;gap:16px}
++.dial{display:flex;flex-direction:column;justify-content:space-between;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 16px 14px;
++box-shadow:0 12px 30px -18px rgba(11,37,69,.35);position:relative;min-width:0}
++.dial h2{margin:0;font-size:14px;font-weight:600;color:var(--mut)}
++.dial svg{display:block;width:100%;height:auto}
++.dial .sub{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:var(--mut);margin-top:2px}
++.dial .sub b{color:var(--ink);font-weight:600}
++.soc{background:linear-gradient(160deg,#fff 0%,#eef5ff 100%)}
++.state{margin:18px 0 6px;font-size:20px;font-weight:600}
++.state span{color:var(--mut);font-weight:400;font-size:15px}
++.flow{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:14px;background:var(--card);
++border:1px solid var(--line);border-radius:18px;padding:14px 18px;margin:16px 0}
++.node{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--mut)}
++.node b{display:block;color:var(--ink);font-size:15px}
++.wire{height:6px;border-radius:6px;background:var(--line);position:relative;overflow:hidden}
++.wire i{position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 14px,var(--sky) 14px 28px);
++opacity:0}
++.wire.in i{opacity:1;animation:mv 1s linear infinite}
++.wire.out i{opacity:1;background:repeating-linear-gradient(90deg,transparent 0 14px,var(--amber) 14px 28px);
++animation:mv 1s linear infinite reverse}
++@keyframes mv{from{transform:translateX(-28px)}to{transform:translateX(0)}}
++.grid{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}
++.panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
++.panel h2{margin:0 0 12px;font-size:16px}
++.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:0}
++.fact{padding:12px 14px;border-left:1px solid var(--line)}
++.fact:nth-child(3n+1){border-left:0}
++.fact:nth-child(n+4){border-top:1px solid var(--line)}
++.fact dt{font-size:13px;color:var(--mut)}
++.fact dd{margin:2px 0 0;font-size:22px}
++.fact dd small{font-size:13px;color:var(--mut);margin-left:3px}
++.chart{height:210px;position:relative}
++.chart canvas{width:100%;height:100%;display:block}
++.legend{display:flex;gap:16px;font-size:13px;color:var(--mut);margin-top:6px}
++.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
++.pack{display:flex;align-items:flex-end;gap:1px;height:150px;padding:8px;border:2px solid var(--ink);border-radius:10px;
++position:relative;background:#f9fbfe}
++.pack:after{content:"";position:absolute;right:-9px;top:50%;width:7px;height:34px;margin-top:-17px;background:var(--ink);
++border-radius:0 4px 4px 0}
++.pack div{flex:1;min-width:1px;border-radius:1px;background:var(--sky)}
++.pack .hi{background:var(--blue)}.pack .lo{background:var(--amber)}
++.pnote{font-size:13px;color:var(--mut);margin-top:10px}
++.sys{margin:0;font-size:14px}
++.sys div{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)}
++.sys div:last-child{border:0}
++.sys dt{color:var(--mut)}.sys dd{margin:0;text-align:right;font-weight:600}
++.warnbox{display:none;margin:0 0 16px;padding:12px 16px;border-radius:12px;background:#fdecea;color:#8a1f1f;
++border:1px solid #f5c2c0}
++footer{max-width:1240px;margin:0 auto;padding:0 20px 28px;font-size:12px;color:var(--mut)}
++@media (max-width:1000px){.dials{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
++@media (max-width:560px){main{padding:16px 12px 32px}.dials{gap:10px}.dial{padding:12px 10px 10px;border-radius:14px}.dial.soc,.dial:last-child{grid-column:1/-1}.dial svg{max-width:280px;margin:0 auto}.dial .sub{font-size:12px;flex-wrap:wrap}.facts{grid-template-columns:1fr 1fr}
++.fact{border-left:0!important;border-top:1px solid var(--line)}.fact:first-child,.fact:nth-child(2){border-top:0}}
++@media (prefers-reduced-motion:reduce){.wire i{animation:none!important}}
++</style></head><body>
++<header><div class=bar>
++<div class=logo><svg width=28 height=28 viewBox="0 0 32 32" aria-hidden=true><circle cx=16 cy=16 r=7 fill="#ffc940"/>
++<g stroke="#ffc940" stroke-width=2.4 stroke-linecap=round><path d="M16 2v4M16 26v4M2 16h4M26 16h4M6 6l3 3M23 23l3 3M26 6l-3 3M9 23l-3 3"/></g></svg>
++INSOLAR <small>BMS</small></div>
++<span id=pill class=pill><span class=dot></span><span id=pillt>Đang kết nối</span></span>
++<span class=sp></span><span class=upd id=upd></span></div>
++<nav aria-label="Trang">
++<a href=/ aria-current=page>Tổng quan</a><a href=/cellmonitor>Cell</a><a href=/advanced>Thông tin pin</a>
++<a href=/events>Sự kiện</a><a href=/settings>Cài đặt</a><a href=/canreplay>CAN</a><a href=/update>Cập nhật</a>
++<a href=/classic>Chi tiết kỹ thuật</a></nav></header>
++<main>
++<div class=warnbox id=warn></div>
++<section class=dials aria-label="Đồng hồ">
++<div class="dial soc"><h2>Dung lượng còn lại</h2><svg id=gSoc viewBox="0 0 240 196"></svg>
++<div class=sub><span>SOC thật <b id=rsoc>-</b></span><span>Còn <b id=rem>-</b></span></div></div>
++<div class=dial><h2>Công suất</h2><svg id=gPow viewBox="0 0 240 196"></svg>
++<div class=sub><span>Xả tối đa <b id=dis>-</b></span><span>Sạc tối đa <b id=chg>-</b></span></div></div>
++<div class=dial><h2>Dòng điện</h2><svg id=gCur viewBox="0 0 240 196"></svg>
++<div class=sub><span>Xả</span><span>Sạc</span></div></div>
++<div class=dial><h2>Điện áp pack</h2><svg id=gVol viewBox="0 0 240 196"></svg>
++<div class=sub><span>Min <b id=vmin>-</b></span><span>Max <b id=vmax>-</b></span></div></div>
++</section>
++<p class=state id=state>Đang đọc dữ liệu pin</p>
++<div class=flow><div class=node><svg width=30 height=30 viewBox="0 0 24 24" aria-hidden=true><rect x=3 y=4 width=18 height=16 rx=2 fill=none stroke="#1257c6" stroke-width="1.8"/><path d="M7 15l3-6 3 4 2-3 2 5" fill=none stroke="#1257c6" stroke-width="1.8"/></svg>
++<div><b>Biến tần</b><span id=inv>-</span></div></div>
++<div class=wire id=wire><i></i></div>
++<div class=node><div style="text-align:right"><b>Pin</b><span id=bat>-</span></div><svg width=30 height=30 viewBox="0 0 24 24" aria-hidden=true><rect x=2 y=7 width=18 height=10 rx=2 fill=none stroke="#1257c6" stroke-width="1.8"/><rect x=20 y=10 width=2 height=4 fill="#1257c6" /><rect x=4 y=9 width=9 height=6 fill="#4aa3f0" /></svg></div></div>
++<div class=grid>
++<div class=panel><h2>Diễn biến 15 phút</h2><div class=chart><canvas id=chart></canvas></div>
++<div class=legend><span><i style="background:#4aa3f0"></i>Công suất sạc</span><span><i style="background:#e0912a"></i>Công suất xả</span><span><i style="background:#0b2545"></i>SOC</span></div></div>
++<div class=panel><h2>Sức khoẻ pin</h2><dl class=facts>
++<div class=fact><dt>SOH</dt><dd class=num id=soh>-</dd></div>
++<div class=fact><dt>Cell thấp nhất</dt><dd class=num id=cmin>-</dd></div>
++<div class=fact><dt>Cell cao nhất</dt><dd class=num id=cmax>-</dd></div>
++<div class=fact><dt>Chênh lệch cell</dt><dd class=num id=cdel>-</dd></div>
++<div class=fact><dt>Nhiệt độ</dt><dd class=num id=temp>-</dd></div>
++<div class=fact><dt>Cách điện</dt><dd class=num id=ins>-</dd></div>
++</dl></div></div>
++<div class=grid style="margin-top:16px">
++<div class=panel><h2 id=packh>Các cell trong pack</h2><div class=pack id=pack aria-label="Điện áp từng cell"></div>
++<p class=pnote id=pnote></p></div>
++<div class=panel><h2>Hệ thống</h2><dl class=sys>
++<div><dt>Đã nạp</dt><dd id=tin>-</dd></div><div><dt>Đã xả</dt><dd id=tout>-</dd></div>
++<div><dt>Thiết bị</dt><dd id=hw>-</dd></div><div><dt>Phần mềm</dt><dd id=fw>-</dd></div>
++<div><dt>Thời gian chạy</dt><dd id=up>-</dd></div></dl></div></div>
++</main>
++<footer>INSOLAR Việt Nam, phần mềm dựa trên Battery-Emulator (GPL-3.0).</footer>
++<script>
++(function(){
++var NS="http://www.w3.org/2000/svg",RM=matchMedia("(prefers-reduced-motion: reduce)").matches;
++function el(t,a,p){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e}
++function $(i){return document.getElementById(i)}
++function fmt(x,d){return x.toLocaleString("vi-VN",{minimumFractionDigits:d,maximumFractionDigits:d})}
++function kw(w){return Math.abs(w)>=1000?fmt(w/1000,1)+" kW":fmt(w,0)+" W"}
++function kwh(wh){return Math.abs(wh)>=1000?fmt(wh/1000,1)+" kWh":fmt(wh,0)+" Wh"}
++/* A 260 degree gauge. Centered gauges (power, current) grow from the top towards the side of the sign. */
++var A0=-220,A1=40;
++function pt(a,r){a=a*Math.PI/180;return[120+r*Math.cos(a),112+r*Math.sin(a)]}
++function arc(a,b,r){if(b<a){var t=a;a=b;b=t}if(b-a<.01)b=a+.01;var p=pt(a,r),q=pt(b,r);
++return"M"+p[0].toFixed(2)+" "+p[1].toFixed(2)+"A"+r+" "+r+" 0 "+(b-a>180?1:0)+" 1 "+q[0].toFixed(2)+" "+q[1].toFixed(2)}
++function Gauge(id,o){var s=$(id);this.o=o;this.v=this.t=o.min>0?o.min:0;
++var d=el("defs",{},s),g=el("linearGradient",{id:id+"g",x1:0,y1:0,x2:1,y2:0},d);
++el("stop",{offset:0,"stop-color":o.c1},g);el("stop",{offset:1,"stop-color":o.c2},g);
++el("path",{d:arc(A0,A1,86),fill:"none",stroke:"#e7edf5","stroke-width":14,"stroke-linecap":"round"},s);
++for(var i=0;i<=26;i++){var a=A0+i*10,m=i%5==0,p=pt(a,m?62:66),q=pt(a,71);
++el("line",{x1:p[0],y1:p[1],x2:q[0],y2:q[1],stroke:m?"#9fb0c4":"#d5dde7","stroke-width":m?2:1},s)}
++if(o.mid){var z=pt(-90,96),z2=pt(-90,76);el("line",{x1:z[0],y1:z[1],x2:z2[0],y2:z2[1],stroke:"#0b2545","stroke-width":2},s)}
++this.bar=el("path",{fill:"none",stroke:"url(#"+id+"g)","stroke-width":14,"stroke-linecap":"round"},s);
++this.nd=el("g",{},s);el("path",{d:"M120 50L114 62L126 62Z",fill:"#0b2545"},this.nd);
++this.kn=el("circle",{r:8,fill:"#fff",stroke:o.c2,"stroke-width":4},s);
++this.tx=el("text",{x:120,y:o.big?128:122,"text-anchor":"middle","class":"big","font-size":o.big||36,"font-weight":700,fill:"#0b2545"},s);
++this.un=el("text",{x:120,y:o.big?150:144,"text-anchor":"middle","font-size":12,fill:"#6a7b90"},s);
++var lo=pt(A0,86),hi=pt(A1,86);
++this.l0=el("text",{x:lo[0],y:lo[1]+24,"text-anchor":"middle","font-size":11,fill:"#8a99ab"},s);
++this.l1=el("text",{x:hi[0],y:hi[1]+24,"text-anchor":"middle","font-size":11,fill:"#8a99ab"},s);this.draw()}
++Gauge.prototype.ang=function(v){var o=this.o,f=(v-o.min)/(o.max-o.min);f=Math.max(0,Math.min(1,f));return A0+f*(A1-A0)};
++Gauge.prototype.draw=function(){var o=this.o,v=this.v,a=this.ang(v),from=o.mid?-90:A0;
++this.bar.setAttribute("d",arc(from,a,86));
++var neg=o.mid&&v<0;if(o.mid)this.bar.setAttribute("stroke",neg?o.neg:"url(#"+this.bar.ownerSVGElement.id+"g)");
++var k=pt(a,86);this.kn.setAttribute("cx",k[0].toFixed(2));this.kn.setAttribute("cy",k[1].toFixed(2));
++this.kn.setAttribute("stroke",neg?o.neg:o.c2);
++this.nd.setAttribute("transform","rotate("+(a+90).toFixed(2)+" 120 112)");
++this.tx.textContent=o.f(v);this.un.textContent=o.u;this.l0.textContent=o.lab(o.min);this.l1.textContent=o.lab(o.max)};
++Gauge.prototype.set=function(t,min,max){if(min!=null){this.o.min=min;this.o.max=max}this.t=t;if(RM){this.v=t;this.draw()}};
++Gauge.prototype.step=function(){var d=this.t-this.v;if(Math.abs(d)<1e-3*(this.o.max-this.o.min)){if(this.v!==this.t){this.v=this.t;this.draw()}return}
++this.v+=d*.12;this.draw()};
++function lab0(x){return fmt(x,0)}
++var G={
++soc:new Gauge("gSoc",{min:0,max:100,c1:"#4aa3f0",c2:"#1257c6",f:function(v){return fmt(v,1)},u:"%",big:46,lab:lab0}),
++pow:new Gauge("gPow",{min:-10,max:10,mid:1,c1:"#7cc4ff",c2:"#1f8be6",neg:"#e0912a",f:function(v){return(v>0?"+":"")+fmt(v,2)},u:"kW",lab:lab0}),
++cur:new Gauge("gCur",{min:-50,max:50,mid:1,c1:"#7cc4ff",c2:"#1f8be6",neg:"#e0912a",f:function(v){return(v>0?"+":"")+fmt(v,1)},u:"A",lab:lab0}),
++vol:new Gauge("gVol",{min:250,max:450,c1:"#9ad0ff",c2:"#1257c6",f:function(v){return fmt(v,1)},u:"V",lab:lab0})};
++(function loop(){for(var k in G)G[k].step();requestAnimationFrame(loop)})();
++/* Round a gauge's scale up to a tidy number so the labels read cleanly. */
++function nice(x){var e=Math.pow(10,Math.floor(Math.log10(Math.max(x,1)))),m=x/e;return(m<=1?1:m<=2?2:m<=2.5?2.5:m<=5?5:10)*e}
++var hist=[],last=0,cnv=$("chart");
++function chart(){var w=cnv.clientWidth,h=cnv.clientHeight,r=devicePixelRatio||1;cnv.width=w*r;cnv.height=h*r;
++var c=cnv.getContext("2d");c.scale(r,r);c.clearRect(0,0,w,h);
++var L=44,R=36,T=8,B=20,W=w-L-R,H=h-T-B,now=Date.now(),span=9e5;
++var pm=1000;hist.forEach(function(p){pm=Math.max(pm,Math.abs(p.p))});pm=nice(pm);
++function X(t){return L+W*(1-(now-t)/span)}function Y(p){return T+H/2-p/pm*H/2}function S(s){return T+H-s/100*H}
++c.strokeStyle="#e3e9f1";c.lineWidth=1;c.fillStyle="#8a99ab";c.font="11px system-ui,sans-serif";
++[-1,-.5,0,.5,1].forEach(function(f){var y=Y(f*pm);c.beginPath();c.moveTo(L,y);c.lineTo(L+W,y);c.stroke();
++c.textAlign="right";c.fillText(kw(f*pm).replace(" kW","k").replace(" W",""),L-6,y+4)});
++c.textAlign="left";[0,50,100].forEach(function(s){c.fillText(s+"%",L+W+6,S(s)+4)});
++c.textAlign="center";[15,10,5,0].forEach(function(m){c.fillText(m?"-"+m+" ph":"bây giờ",X(now-m*6e4),h-4)});
++if(hist.length<2)return;
++["in","out"].forEach(function(side){c.beginPath();c.moveTo(X(hist[0].t),Y(0));
++hist.forEach(function(p){var v=side=="in"?Math.max(p.p,0):Math.min(p.p,0);c.lineTo(X(p.t),Y(v))});
++c.lineTo(X(hist[hist.length-1].t),Y(0));c.closePath();
++var g=c.createLinearGradient(0,T,0,T+H);
++if(side=="in"){g.addColorStop(0,"rgba(74,163,240,.55)");g.addColorStop(.5,"rgba(74,163,240,.08)")}
++else{g.addColorStop(.5,"rgba(224,145,42,.08)");g.addColorStop(1,"rgba(224,145,42,.55)")}c.fillStyle=g;c.fill()});
++c.beginPath();hist.forEach(function(p,i){c[i?"lineTo":"moveTo"](X(p.t),S(p.s))});c.strokeStyle="#0b2545";c.lineWidth=2;c.stroke()}
++function pack(cells,cmin,cmax,soc){var box=$("pack"),n=cells.length,real=cells.filter(function(x){return x>0}).length;
++var show=n||100;if(box.children.length!=show){box.innerHTML="";for(var i=0;i<show;i++)box.appendChild(document.createElement("div"))}
++var lo=Infinity,hi=0;cells.forEach(function(x){if(x>0){lo=Math.min(lo,x);hi=Math.max(hi,x)}});
++for(var i=0;i<show;i++){var d=box.children[i],x=cells[i]||0,f;
++if(real>n*.8&&hi>lo){f=.35+.65*(x-lo)/(hi-lo);d.className=x==hi?"hi":x==lo?"lo":"";d.title="Cell "+(i+1)+": "+x+" mV"}
++else{f=soc/100;d.className="";d.title=""}d.style.height=Math.max(2,f*100)+"%"}
++$("packh").textContent=n?"Các cell trong pack ("+n+" cell nối tiếp)":"Các cell trong pack";
++$("pnote").textContent=real>n*.8&&n?"Cột cao là cell áp cao. Xanh đậm: cao nhất, cam: thấp nhất. Chạm vào cột để xem điện áp.":
++"Chưa đọc được điện áp từng cell, đang hiển thị mức SOC. Cell thấp nhất "+cmin+" mV, cao nhất "+cmax+" mV."}
++function upd(d){last=Date.now();
++var st=["ok","warn","err","warn"][d.st]||"",txt=["Hoạt động bình thường","Có cảnh báo","Có lỗi","Đang cập nhật"][d.st]||"-";
++if(d.bms==0){st="err";txt="Mất kết nối BMS"}
++$("pill").className="pill "+st;$("pillt").textContent=txt;
++var p=d.p,soc=d.soc/100;
++G.soc.set(soc);
++var pmax=nice(Math.max(d.chg,d.dis,Math.abs(p),1000)/1000);G.pow.set(p/1000,-pmax,pmax);
++var amax=nice(Math.max(Math.abs(d.a)/10,d.v>0?Math.max(d.chg,d.dis)/(d.v/10):0,10));G.cur.set(d.a/10,-amax,amax);
++var vlo=Math.floor(d.vmin/100)*10,vhi=Math.ceil(d.vmax/100)*10;if(vhi<=vlo){vlo=0;vhi=500}G.vol.set(d.v/10,vlo,vhi);
++$("rsoc").textContent=fmt(d.rsoc/100,1)+" %";$("rem").textContent=kwh(d.rem)+" / "+kwh(d.cap);
++$("chg").textContent=kw(d.chg);$("dis").textContent=kw(d.dis);
++$("vmin").textContent=fmt(d.vmin/10,0)+" V";$("vmax").textContent=fmt(d.vmax/10,0)+" V";
++var s;if(d.bms==0)s="Không nhận được dữ liệu từ BMS. Kiểm tra dây CAN và nguồn 12 V của pin.";
++else if(p>50){var h=(d.cap-d.rem)/p;s="Đang sạc "+kw(p)+(h>0&&h<48?"<span>, đầy sau khoảng "+(h<1?Math.round(h*60)+" phút":fmt(h,1)+" giờ")+"</span>":"")}
++else if(p<-50){var h2=d.rem/-p;s="Đang xả "+kw(-p)+(h2<48?"<span>, đủ dùng khoảng "+(h2<1?Math.round(h2*60)+" phút":fmt(h2,1)+" giờ")+" nữa</span>":"")}
++else s="Pin đang nghỉ<span>, "+(d.bms==2?"contactor đã đóng":"contactor đang mở")+"</span>";
++$("state").innerHTML=s;
++var w=$("wire");w.className="wire"+(p>50?" in":p<-50?" out":"");
++$("inv").textContent=d.inv||"Chưa chọn";$("bat").textContent=d.bat||"Chưa chọn";
++$("soh").innerHTML=d.sohok?fmt(d.soh/100,1)+"<small>%</small>":"-";
++$("cmin").innerHTML=fmt(d.cmin/1000,3)+"<small>V</small>";$("cmax").innerHTML=fmt(d.cmax/1000,3)+"<small>V</small>";
++$("cdel").innerHTML=(d.cmax-d.cmin)+"<small>mV</small>";
++$("temp").innerHTML=fmt(d.tmin/10,0)+"–"+fmt(d.tmax/10,0)+"<small>°C</small>";
++$("ins").innerHTML=d.ins<0?"-":fmt(d.ins,0)+"<small>kΩ</small>";
++$("tin").textContent=kwh(d.in);$("tout").textContent=kwh(d.out);$("hw").textContent=d.hw;$("fw").textContent=d.fw;
++var u=d.up,dd=Math.floor(u/86400),hh=Math.floor(u%86400/3600),mm=Math.floor(u%3600/60);
++$("up").textContent=(dd?dd+" ngày ":"")+hh+" giờ "+mm+" phút";
++var wb=$("warn");if(d.cmax-d.cmin>300&&d.cmin>0){wb.style.display="block";wb.textContent="Chênh lệch giữa các cell lớn ("+(d.cmax-d.cmin)+" mV). Nên kiểm tra cân bằng cell."}else wb.style.display="none";
++hist.push({t:last,p:p,s:soc});while(hist.length&&last-hist[0].t>9e5)hist.shift();
++chart();pack(d.cells||[],d.cmin,d.cmax,soc)}
++function poll(){fetch("/insolar.json",{cache:"no-store"}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(upd)
++.catch(function(){$("pill").className="pill err";$("pillt").textContent="Mất kết nối thiết bị"}).then(function(){setTimeout(poll,2000)})}
++setInterval(function(){if(last)$("upd").textContent="Cập nhật "+Math.round((Date.now()-last)/1000)+" giây trước"},1000);
++addEventListener("resize",chart);poll();
++})();
++</script></body></html>)INSDASH";
++
++#endif
+diff --git a/Software/src/devboard/webserver/webserver.cpp b/Software/src/devboard/webserver/webserver.cpp
+index 480b40a..62ea4d1 100644
+--- a/Software/src/devboard/webserver/webserver.cpp
++++ b/Software/src/devboard/webserver/webserver.cpp
+@@ -40,6 +40,7 @@
+ #include "esp_task_wdt.h"
+ #include "favicon.h"
+ #include "help_js.h"
++#include "insolar_dash.h"
+ #include "html_escape.h"
+ #if !defined(SMALL_FLASH_DEVICE) && __has_include("help_json_autogen.h")
+ #include "help_json_autogen.h"  // generated by tools/embed_help_json.py
+@@ -373,11 +374,26 @@ void init_webserver() {
+   });
+ 
+   // Route for root / web page
++#ifndef SMALL_FLASH_DEVICE
++  // INSOLAR dashboard as the landing page; the original main page moves to /classic.
++  def_route_with_auth("/", server, HTTP_GET, [](AsyncWebServerRequest* request) {
++    // Clear OTA active flag as a safeguard in case onOTAEnd() wasn't called
++    ota_active = false;
++    send_insolar_dashboard(request);
++  });
++  def_route_with_auth("/insolar.json", server, HTTP_GET,
++                      [](AsyncWebServerRequest* request) { send_insolar_data(request); });
++  def_route_with_auth("/classic", server, HTTP_GET, [](AsyncWebServerRequest* request) {
++    ota_active = false;
++    send_main_page(request, false);
++  });
++#else
+   def_route_with_auth("/", server, HTTP_GET, [](AsyncWebServerRequest* request) {
+     // Clear OTA active flag as a safeguard in case onOTAEnd() wasn't called
+     ota_active = false;
+     send_main_page(request, false);
+   });
++#endif
+ 
+   // The changing part of the main page on its own. The page polls this instead of reloading itself.
+   def_route_with_auth("/live", server, HTTP_GET, [](AsyncWebServerRequest* request) { send_main_page(request, true); });
+-- 
+2.43.0
+
+
+From 4ca6ae15cb8975d09f091d28c7c99f1c8cc2df44 Mon Sep 17 00:00:00 2001
+From: INSOLAR <dev@insolar.vn>
+Date: Mon, 30 Nov 2026 10:48:51 +0700
+Subject: [PATCH 4/4] INSOLAR Monitor upload, fix default-on VinFast checkboxes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018GMiH4SSK4qzd8GSFF3ZXS
+---
+ Software/Software.cpp                         |  3 +
+ Software/src/communication/nvm/comm_nvm.cpp   |  5 ++
+ .../src/devboard/insolar/insolar_cloud.cpp    | 86 +++++++++++++++++++
+ Software/src/devboard/insolar/insolar_cloud.h | 22 +++++
+ .../src/devboard/webserver/insolar_dash.cpp   | 10 ++-
+ .../src/devboard/webserver/insolar_dash.h     |  5 ++
+ .../devboard/webserver/insolar_dash_html.h    |  5 +-
+ .../src/devboard/webserver/settings_html.cpp  | 24 ++++++
+ Software/src/devboard/webserver/webserver.cpp | 15 ++--
+ 9 files changed, 165 insertions(+), 10 deletions(-)
+ create mode 100644 Software/src/devboard/insolar/insolar_cloud.cpp
+ create mode 100644 Software/src/devboard/insolar/insolar_cloud.h
+
+diff --git a/Software/Software.cpp b/Software/Software.cpp
+index 249829a..2185df2 100644
+--- a/Software/Software.cpp
++++ b/Software/Software.cpp
+@@ -22,6 +22,7 @@
+ #include "src/datalayer/datalayer.h"
+ #include "src/devboard/display/display.h"
+ #include "src/devboard/espnow/espnow.h"
++#include "src/devboard/insolar/insolar_cloud.h"
+ #include "src/devboard/mqtt/mqtt.h"
+ #include "src/devboard/safety/parallel_safety.h"
+ #include "src/devboard/safety/restart_core_reset.h"
+@@ -812,6 +813,8 @@ void setup() {
+     }
+   }
+ 
++  init_insolar_cloud();
++
+   xTaskCreatePinnedToCore((TaskFunction_t)&core_loop, "core_loop", 4096, NULL, TASK_CORE_PRIO, &main_loop_task,
+                           esp32hal->CORE_FUNCTION_CORE());
+ 
+diff --git a/Software/src/communication/nvm/comm_nvm.cpp b/Software/src/communication/nvm/comm_nvm.cpp
+index ff8b08f..90a83f3 100644
+--- a/Software/src/communication/nvm/comm_nvm.cpp
++++ b/Software/src/communication/nvm/comm_nvm.cpp
+@@ -3,6 +3,7 @@
+ #include "../../battery/BATTERIES.h"
+ #include "../../battery/Battery.h"
+ #include "../../battery/VINFAST-BATTERY.h"
++#include "../../devboard/insolar/insolar_cloud.h"
+ #ifndef SMALL_FLASH_DEVICE  // Chargers are left out of the small flash devices
+ #include "../../charger/CanCharger.h"
+ #endif  // SMALL_FLASH_DEVICE
+@@ -330,6 +331,10 @@ void init_stored_settings() {
+   espnow_enabled = settings.getBool("ESPNOWENABLED", false);
+   espnow_peer_macs = settings.getString("ESPNOWMACS").c_str();
+   mqtt_enabled = settings.getBool("MQTTENABLED", false);
++  insolar_cloud_enabled = settings.getBool("INSCLOUD", false);
++  insolar_cloud_server = settings.getString("INSSERVER");
++  insolar_cloud_id = settings.getString("INSGWID");
++  insolar_cloud_key = settings.getString("INSGWKEY");
+   // Capped, so a value saved before the range was narrowed is taken into use within it.
+   mqtt_timeout_ms = mqtt_clamp_timeout_ms(settings.getUInt("MQTTTIMEOUT", 2000));
+   mqtt_publish_interval_ms = settings.getUInt("MQTTPUBLISHMS", 5000);
+diff --git a/Software/src/devboard/insolar/insolar_cloud.cpp b/Software/src/devboard/insolar/insolar_cloud.cpp
+new file mode 100644
+index 0000000..9b5d72a
+--- /dev/null
++++ b/Software/src/devboard/insolar/insolar_cloud.cpp
+@@ -0,0 +1,86 @@
++#include "insolar_cloud.h"
++#include <WiFi.h>
++#include "../hal/hal.h"
++#include "../utils/logging.h"
++#include "../webserver/insolar_dash.h"
++#include "esp_crt_bundle.h"
++#include "esp_http_client.h"
++
++bool insolar_cloud_enabled = false;
++String insolar_cloud_server = "";
++String insolar_cloud_id = "";
++String insolar_cloud_key = "";
++
++static volatile int cloud_status = 0;
++static const uint32_t UPLOAD_INTERVAL_MS = 10000;
++
++int insolar_cloud_status() {
++  return insolar_cloud_enabled ? cloud_status : 0;
++}
++
++static int upload_once(const String& url, const String& body) {
++  esp_http_client_config_t cfg = {};
++  cfg.url = url.c_str();
++  cfg.method = HTTP_METHOD_POST;
++  cfg.timeout_ms = 8000;
++  cfg.crt_bundle_attach = esp_crt_bundle_attach;
++  cfg.keep_alive_enable = false;
++  esp_http_client_handle_t client = esp_http_client_init(&cfg);
++  if (!client) {
++    return -1;
++  }
++  esp_http_client_set_header(client, "Content-Type", "application/json");
++  esp_http_client_set_header(client, "X-GW-ID", insolar_cloud_id.c_str());
++  esp_http_client_set_header(client, "X-GW-KEY", insolar_cloud_key.c_str());
++  esp_http_client_set_post_field(client, body.c_str(), body.length());
++  const esp_err_t err = esp_http_client_perform(client);
++  const int code = (err == ESP_OK) ? esp_http_client_get_status_code(client) : -1;
++  esp_http_client_cleanup(client);
++  return code;
++}
++
++static void insolar_cloud_loop(void*) {
++  String url = insolar_cloud_server;
++  url.trim();
++  while (url.endsWith("/")) {
++    url.remove(url.length() - 1);
++  }
++  if (url.startsWith("wss://")) {
++    url = "https://" + url.substring(6);  // accept the address the Monitor shows for gateways
++  } else if (url.startsWith("ws://")) {
++    url = "http://" + url.substring(5);
++  } else if (!url.startsWith("http://") && !url.startsWith("https://")) {
++    url = "https://" + url;
++  }
++  url += "/gw/push";
++
++  int last_logged = 0;
++  while (true) {
++    if (WiFi.status() == WL_CONNECTED) {
++      const int code = upload_once(url, insolar_build_json());
++      cloud_status = code;
++      if (code != last_logged) {
++        logging.printf("INSOLAR Monitor: upload status %d\n", code);
++        last_logged = code;
++      }
++    } else {
++      cloud_status = 1;
++    }
++    delay(UPLOAD_INTERVAL_MS);
++  }
++}
++
++void init_insolar_cloud() {
++  if (!insolar_cloud_enabled) {
++    return;
++  }
++  if (insolar_cloud_server.length() == 0 || insolar_cloud_id.length() == 0 || insolar_cloud_key.length() == 0) {
++    logging.println("INSOLAR Monitor: server, ID or key missing, upload disabled");
++    cloud_status = 0;
++    insolar_cloud_enabled = false;
++    return;
++  }
++  cloud_status = 1;
++  // Low priority, its own task: a slow server must never hold up the CAN loop.
++  xTaskCreatePinnedToCore(insolar_cloud_loop, "insolar_cloud", 8192, NULL, 1, NULL, esp32hal->WIFICORE());
++}
+diff --git a/Software/src/devboard/insolar/insolar_cloud.h b/Software/src/devboard/insolar/insolar_cloud.h
+new file mode 100644
+index 0000000..8e42480
+--- /dev/null
++++ b/Software/src/devboard/insolar/insolar_cloud.h
+@@ -0,0 +1,22 @@
++#ifndef INSOLAR_CLOUD_H
++#define INSOLAR_CLOUD_H
++
++#include <Arduino.h>
++
++// INSOLAR Monitor upload: every few seconds the emulator posts its state (the same JSON as the
++// dashboard's /insolar.json) to <server>/gw/push, authenticated with the gateway ID and key the
++// INSOLAR Monitor shows when the gateway is created there. HTTPS is verified against the ESP-IDF
++// certificate bundle.
++
++extern bool insolar_cloud_enabled;
++extern String insolar_cloud_server;  // e.g. https://insolar-monitor.example.workers.dev
++extern String insolar_cloud_id;      // gw_xxxxxx
++extern String insolar_cloud_key;
++
++void init_insolar_cloud();
++
++// 0 = off, 1 = waiting for Wi-Fi / first upload, 200 = last upload accepted,
++// other = last HTTP status, -1 = could not reach the server.
++int insolar_cloud_status();
++
++#endif
+diff --git a/Software/src/devboard/webserver/insolar_dash.cpp b/Software/src/devboard/webserver/insolar_dash.cpp
+index 32af4a0..a06f04b 100644
+--- a/Software/src/devboard/webserver/insolar_dash.cpp
++++ b/Software/src/devboard/webserver/insolar_dash.cpp
+@@ -6,11 +6,12 @@
+ #include "../utils/events.h"
+ #include "../utils/millis64.h"
+ extern const char* version_number;  // defined in Software.cpp
++#include "../insolar/insolar_cloud.h"
+ #include "insolar_dash_html.h"
+ 
+ // Everything the dashboard shows, in one small JSON object. Short keys keep it light: the page
+ // asks for it every two seconds.
+-void send_insolar_data(AsyncWebServerRequest* request) {
++String insolar_build_json() {
+   const auto& ag = datalayer.aggregate;
+   const auto& bs = datalayer.battery.status;
+   const auto& bi = datalayer.battery.info;
+@@ -59,6 +60,8 @@ void send_insolar_data(AsyncWebServerRequest* request) {
+   add_str("inv", inverter ? inverter->name() : "");
+   add_str("hw", esp32hal ? esp32hal->name() : "");
+   add_str("fw", version_number);
++  snprintf(b, sizeof(b), "\"cloud\":%d,", insolar_cloud_status());
++  j += b;
+ 
+   j += "\"cells\":[";
+   const uint16_t n = bi.number_of_cells <= MAX_AMOUNT_CELLS ? bi.number_of_cells : MAX_AMOUNT_CELLS;
+@@ -68,8 +71,11 @@ void send_insolar_data(AsyncWebServerRequest* request) {
+     j += String(bs.cell_voltages_mV[i]);
+   }
+   j += "]}";
++  return j;
++}
+ 
+-  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", j);
++void send_insolar_data(AsyncWebServerRequest* request) {
++  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", insolar_build_json());
+   response->addHeader("Cache-Control", "no-store");
+   request->send(response);
+ }
+diff --git a/Software/src/devboard/webserver/insolar_dash.h b/Software/src/devboard/webserver/insolar_dash.h
+index 582967d..7fb6a8a 100644
+--- a/Software/src/devboard/webserver/insolar_dash.h
++++ b/Software/src/devboard/webserver/insolar_dash.h
+@@ -4,8 +4,13 @@
+ // INSOLAR dashboard: the landing page ("/") and its data feed ("/insolar.json").
+ // The original main page stays available at "/classic".
+ 
++#include <Arduino.h>
++
+ class AsyncWebServerRequest;
+ 
++// The JSON object the dashboard and the INSOLAR Monitor upload share.
++String insolar_build_json();
++
+ void send_insolar_dashboard(AsyncWebServerRequest* request);
+ void send_insolar_data(AsyncWebServerRequest* request);
+ 
+diff --git a/Software/src/devboard/webserver/insolar_dash_html.h b/Software/src/devboard/webserver/insolar_dash_html.h
+index 521557a..56aeaf0 100644
+--- a/Software/src/devboard/webserver/insolar_dash_html.h
++++ b/Software/src/devboard/webserver/insolar_dash_html.h
+@@ -26,7 +26,7 @@ background:rgba(255,255,255,.1);font-size:13px;border:1px solid rgba(255,255,255
+ .ok .dot{background:#3ee08f;box-shadow:0 0 0 4px rgba(62,224,143,.18)}
+ .warn .dot{background:#ffbf47}.err .dot{background:#ff6b6b}
+ .sp{flex:1}
+-.upd{font-size:12px;opacity:.7}
++.upd{font-size:12px;opacity:.7}#cloud{margin-right:14px}
+ nav{max-width:1240px;margin:0 auto;padding:0 12px;display:flex;gap:2px;overflow-x:auto}
+ nav a{padding:10px 12px 12px;font-size:14px;text-decoration:none;color:rgba(255,255,255,.72);white-space:nowrap;
+ border-bottom:3px solid transparent}
+@@ -92,7 +92,7 @@ footer{max-width:1240px;margin:0 auto;padding:0 20px 28px;font-size:12px;color:v
+ <g stroke="#ffc940" stroke-width=2.4 stroke-linecap=round><path d="M16 2v4M16 26v4M2 16h4M26 16h4M6 6l3 3M23 23l3 3M26 6l-3 3M9 23l-3 3"/></g></svg>
+ INSOLAR <small>BMS</small></div>
+ <span id=pill class=pill><span class=dot></span><span id=pillt>Đang kết nối</span></span>
+-<span class=sp></span><span class=upd id=upd></span></div>
++<span class=sp></span><span class=upd id=cloud></span><span class=upd id=upd></span></div>
+ <nav aria-label="Trang">
+ <a href=/ aria-current=page>Tổng quan</a><a href=/cellmonitor>Cell</a><a href=/advanced>Thông tin pin</a>
+ <a href=/events>Sự kiện</a><a href=/settings>Cài đặt</a><a href=/canreplay>CAN</a><a href=/update>Cập nhật</a>
+@@ -234,6 +234,7 @@ $("cmin").innerHTML=fmt(d.cmin/1000,3)+"<small>V</small>";$("cmax").innerHTML=fm
+ $("cdel").innerHTML=(d.cmax-d.cmin)+"<small>mV</small>";
+ $("temp").innerHTML=fmt(d.tmin/10,0)+"–"+fmt(d.tmax/10,0)+"<small>°C</small>";
+ $("ins").innerHTML=d.ins<0?"-":fmt(d.ins,0)+"<small>kΩ</small>";
++var cl=d.cloud;$("cloud").textContent=cl==200?"Đã gửi lên INSOLAR Monitor":cl==1?"Monitor: chờ Wi-Fi có internet":cl==-1?"Monitor: không kết nối được":cl>1?"Monitor: lỗi "+cl+(cl==401?" (sai ID/khoá)":""):"";
+ $("tin").textContent=kwh(d.in);$("tout").textContent=kwh(d.out);$("hw").textContent=d.hw;$("fw").textContent=d.fw;
+ var u=d.up,dd=Math.floor(u/86400),hh=Math.floor(u%86400/3600),mm=Math.floor(u%3600/60);
+ $("up").textContent=(dd?dd+" ngày ":"")+hh+" giờ "+mm+" phút";
+diff --git a/Software/src/devboard/webserver/settings_html.cpp b/Software/src/devboard/webserver/settings_html.cpp
+index eb031e3..b9cc1f8 100644
+--- a/Software/src/devboard/webserver/settings_html.cpp
++++ b/Software/src/devboard/webserver/settings_html.cpp
+@@ -1182,6 +1182,18 @@ String raw_settings_processor(const String& var, BatteryEmulatorSettingsStore& s
+     return settings.getString("VFCELLDIDS");
+   }
+ 
++  if (var == "INSCLOUD") {
++    return settings.getBool("INSCLOUD") ? "checked" : "";
++  }
++
++  if (var == "INSSERVER") {
++    return settings.getString("INSSERVER");
++  }
++
++  if (var == "INSGWID") {
++    return settings.getString("INSGWID");
++  }
++
+   if (var == "VFCRCPAR") {
+     return settings.getString("VFCRCPAR");
+   }
+@@ -2594,6 +2606,18 @@ String qnhck_zero_text(uint16_t zero_mV) {
+         pattern="\s*[0-9A-Fa-f]{2}([:\-]?[0-9A-Fa-f]{2}){5}(\s*[,;]\s*[0-9A-Fa-f]{2}([:\-]?[0-9A-Fa-f]{2}){5})*\s*" />
+         </div>
+ 
++        <label>INSOLAR Monitor: </label>
++        <input type='checkbox' name='INSCLOUD' value='on' %INSCLOUD%
++          title="Send the battery data to INSOLAR Monitor every 10 seconds (needs Wi-Fi with internet)" />
++        <label>Monitor address: </label>
++        <input type='text' name='INSSERVER' value="%INSSERVER%" maxlength="120"
++          pattern="(https?|wss?)://[A-Za-z0-9.\-:/]+" placeholder="https://insolar-monitor....workers.dev" />
++        <label>Gateway ID: </label>
++        <input type='text' name='INSGWID' value="%INSGWID%" maxlength="32" pattern="gw_[a-z0-9]+" placeholder="gw_..." />
++        <label>Gateway key: </label>
++        <input type='password' name='INSGWKEY' value="" maxlength="64" autocomplete="new-password"
++          pattern="[ -~]+" placeholder='Leave blank to keep unchanged' />
++
+         <label>Enable MQTT: </label>
+         <input type='checkbox' name='MQTTENABLED' value='on' %MQTTENABLED% />
+ 
+diff --git a/Software/src/devboard/webserver/webserver.cpp b/Software/src/devboard/webserver/webserver.cpp
+index 62ea4d1..9083ed0 100644
+--- a/Software/src/devboard/webserver/webserver.cpp
++++ b/Software/src/devboard/webserver/webserver.cpp
+@@ -658,7 +658,7 @@ void init_webserver() {
+       "PYLONOFFSET",  "PYLONORDER",    "DEYEBYD",    "NCCONTACTOR",  "TRIBTR",        "CNTCTRLTRI",     "ESPNOWENABLED",
+       "PRIMOGEN24",   "LOWPASSFILTER", "WEBAUTH",    "SLOWCANINV",   "CHGTAPERSOC",   "MEASURECPUTEMP", "SYSLOGEN",
+       "PERBMSDEFSOC", "PERBMSSKIPBAL", "INVOFFGRID", "CHGESTIMATED", "MQTTHEAP",      "HADISCFWU",      "INVACCREB",
+-      "LEAFAUTOOFS",  "PARHEADROOM",   "VFINVCUR",   "VFVCUEMU",     "VFDIDSCAN",
++      "LEAFAUTOOFS",  "PARHEADROOM",   "VFINVCUR",   "VFVCUEMU",     "VFDIDSCAN",   "INSCLOUD",
+ #ifndef SMALL_FLASH_DEVICE
+       "CTINVERT",
+ #endif  // SMALL_FLASH_DEVICE
+@@ -682,7 +682,8 @@ void init_webserver() {
+ 
+   const char* stringSettingNames[] = {
+       "APPASSWORD", "HOSTNAME", "MQTTSERVER", "MQTTUSER",    "MQTTPASSWORD", "HTTPUSER",   "HTTPPASS",   "LOCALIP",
+-      "GATEWAY",    "SUBNET",   "DNS",        "HADISCTOPIC", "SYSLOGIP",     "ESPNOWMACS", "VFCELLDIDS", "VFCRCPAR"};
++      "GATEWAY",    "SUBNET",   "DNS",        "HADISCTOPIC", "SYSLOGIP",     "ESPNOWMACS", "VFCELLDIDS", "VFCRCPAR",
++      "INSSERVER",  "INSGWID",  "INSGWKEY"};
+ 
+   // Balancing strategy of the 1st, 2nd and 3rd Nissan LEAF pack
+   const char* leafChgStaRqNames[] = {"CHGSTARQ", "CHGSTARQ2", "CHGSTARQ3"};
+@@ -872,7 +873,7 @@ void init_webserver() {
+               // Password fields are rendered blank; an empty value means "keep unchanged".
+               const bool isPasswordField =
+                   (std::string(stringSetting) == "APPASSWORD" || std::string(stringSetting) == "MQTTPASSWORD" ||
+-                   std::string(stringSetting) == "HTTPPASS");
++                   std::string(stringSetting) == "HTTPPASS" || std::string(stringSetting) == "INSGWKEY");
+               if (isPasswordField && p->value().isEmpty()) {
+                 continue;  // keep existing stored password
+               }
+@@ -887,11 +888,13 @@ void init_webserver() {
+           auto p = request->getParam(boolSetting, true);
+           // The comparison default must match what the firmware boots with when the
+           // key is unset, or saving that state writes nothing and the page keeps
+-          // disagreeing with the firmware. Only three bools boot true: WIFIAPENABLED,
+-          // LEAFAUTOOFS and GTWRHD (whose boot fallback is the driver global).
++          // disagreeing with the firmware. Bools that boot true: WIFIAPENABLED, LEAFAUTOOFS,
++          // VFINVCUR, VFVCUEMU and GTWRHD (whose boot fallback is the driver global).
+           bool default_value = false;
+           if (std::string(boolSetting) == std::string("WIFIAPENABLED") ||
+-              std::string(boolSetting) == std::string("LEAFAUTOOFS")) {
++              std::string(boolSetting) == std::string("LEAFAUTOOFS") ||
++              std::string(boolSetting) == std::string("VFINVCUR") ||
++              std::string(boolSetting) == std::string("VFVCUEMU")) {
+             default_value = true;
+           } else if (std::string(boolSetting) == std::string("GTWRHD")) {
+             default_value = user_selected_tesla_GTW_rightHandDrive;
+-- 
+2.43.0
+
