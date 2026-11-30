@@ -710,6 +710,24 @@ async function api(req, env, url, ctx) {
   return json({ error: "Not found" }, 404);
 }
 
+// MỚI (30/11/2026): bộ chuyển đổi pin INSOLAR BMS gửi dữ liệu: POST /gw/push, header X-GW-ID + X-GW-KEY, thân = JSON /insolar.json của mạch
+async function gatewayPush(req, env) {
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  const id = req.headers.get("X-GW-ID") || "";
+  const key = req.headers.get("X-GW-KEY") || "";
+  if (!/^gw_[a-z0-9]+$/.test(id) || !key) return new Response("Unauthorized", { status: 401 });
+  const g = await env.DB.prepare("SELECT * FROM gateways WHERE id=?1").bind(id).first();
+  if (!g || !safeEqual(g.key_hash, await sha256Hex(key))) {
+    await new Promise((r) => setTimeout(r, 500));
+    return new Response("Unauthorized", { status: 401 });
+  }
+  if (g.profile !== "insolar_bms") return json({ error: "Gateway này không phải loại INSOLAR BMS — sửa Dòng thiết bị trong INSOLAR Monitor" }, 409);
+  const body = await req.text();
+  if (body.length > 20000) return json({ error: "Gói quá lớn" }, 413);
+  const { key_hash, ...gw } = g;
+  return hub(env, id).fetch(new Request("https://hub/push", { method: "POST", body, headers: { "X-Gateway": JSON.stringify(gw), "CF-Connecting-IP": req.headers.get("CF-Connecting-IP") || "" } }));
+}
+
 // Gateway kết nối: wss://<tên miền>/gw/ws?id=gw_xxx&key=yyy
 async function gatewayConnect(req, env, url) {
   if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected websocket", { status: 426 });
@@ -732,6 +750,7 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === "/gw/ws") return await gatewayConnect(req, env, url);
+      if (url.pathname === "/gw/push") return await gatewayPush(req, env);
       if (url.pathname === "/flash") return new Response(FLASH_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
       if (url.pathname === "/flash/manifest.json") {
         return json({ name: "INSOLAR Gateway", version: "1.0.0", new_install_prompt_erase: true,

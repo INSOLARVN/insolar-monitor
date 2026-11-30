@@ -3,7 +3,9 @@
 // giữ nguyên quy tắc (rule 1..10, scale, offset, mask, lookup, sensors ghép…).
 import { PROFILES as HA_PROFILES } from "../profiles/index.js";
 // MỚI (13/11/2026): "none" = gateway chỉ đọc BMS, không đọc inverter (cổng RS485 inverter để trống, không mất thời gian chờ)
-const PROFILES = { none: { id: "none", label: "Không đọc inverter (chỉ đọc BMS)", manufacturer: "", parameters: [] }, ...HA_PROFILES };
+// MỚI (30/11/2026): "insolar_bms" = bộ chuyển đổi pin INSOLAR BMS (pin xe VinFast… ↔ biến tần), tự gửi dữ liệu qua /gw/push, không dùng thanh ghi
+const PROFILES = { none: { id: "none", label: "Không đọc inverter (chỉ đọc BMS)", manufacturer: "", parameters: [] },
+  insolar_bms: { id: "insolar_bms", label: "Bộ chuyển đổi pin INSOLAR BMS (pin xe VinFast…)", manufacturer: "INSOLAR", parameters: [] }, ...HA_PROFILES };
 
 const DEF = { update_interval: 60, code: 0x03, min_span: 25, max_size: 125, digits: 6 };
 const PARAM_KEYS = { mod: "mod", mppt: "mppt", l: "phase", pack: "pack" };

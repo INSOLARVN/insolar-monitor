@@ -472,7 +472,7 @@ const ago = (iso) => {
 };
 const vnDate = (d = new Date()) => new Date(d.getTime() + 7 * 3600e3).toISOString().slice(0, 10);
 const STATUS = { online: "Trực tuyến", offline: "Ngoại tuyến", alarm: "Cảnh báo" };
-const BRAND = { solarman: "Solarman", solarman_app: "Solarman", solarman_biz: "Solarman", deyecloud: "Deye Cloud", solis: "Solis", solax: "SolaX", foxess: "FoxESS", sigen: "Sigenergy", inteless: "PV Pro", demo: "Demo", deye: "Deye", srne: "SRNE", sofar: "Sofar", afore: "Afore", kstar: "Kstar" };
+const BRAND = { solarman: "Solarman", solarman_app: "Solarman", solarman_biz: "Solarman", deyecloud: "Deye Cloud", solis: "Solis", solax: "SolaX", foxess: "FoxESS", sigen: "Sigenergy", inteless: "PV Pro", insolar: "INSOLAR BMS", demo: "Demo", deye: "Deye", srne: "SRNE", sofar: "Sofar", afore: "Afore", kstar: "Kstar" };
 let toastT;
 function toast(t) { document.querySelectorAll(".toast").forEach((x) => x.remove()); const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.append(d); clearTimeout(toastT); toastT = setTimeout(() => d.remove(), 2800); }
 
@@ -1914,6 +1914,8 @@ async function renderGateways() {
   setTabs(TOP_TABS, "#/gateways");
   app.innerHTML = `<div class="page">${header("Gateway INSOLAR", `<span class="pill">${ico("gw", 'style="width:14px;height:14px;color:var(--brand)"')} RS485 · CAN · BMS</span>`, themeBtn(), `<button class="icobtn" id="gAdd" aria-label="Thêm gateway">${ico("plus")}</button>`)}
     <div class="wrap ${viewCls("top", 1)}" style="padding-top:12px"><div class="note">Gateway là mạch ESP32 gắn tại nhà khách: đọc inverter qua RS485 (hoặc qua dongle Solarman trong mạng LAN), nghe CAN-H/CAN-L giữa pin và inverter, đọc BMS từng cell, và nhận lệnh cài đặt từ xa.</div>
+    <div class="note mt"><b>Bộ chuyển đổi pin INSOLAR BMS</b> (pin xe VinFast… chạy với biến tần HV): thêm gateway, chọn dòng <b>"Bộ chuyển đổi pin INSOLAR BMS"</b>, rồi nhập 3 dòng thông tin vào mạch. <!-- MỚI (30/11/2026) -->
+      <div class="row2 mt"><a class="btn" href="/download/INSOLAR-NapFirmware.zip" download>Tải phần mềm nạp firmware (Windows)</a><a class="btn" href="/download/INSOLAR-BMS-firmware.zip" download>Tải firmware (cập nhật qua Wi-Fi)</a></div></div>
     <div id="gl" class="slist mt"><div class="spin"></div></div></div></div>`;
   $("#gAdd").onclick = () => gatewayForm();
   if (!S.profiles) S.profiles = await api("/api/profiles").catch(() => []);
@@ -1934,6 +1936,7 @@ function gatewayForm(g) {
   openSheet(`<h2>${isEdit ? "Sửa gateway" : "Thêm gateway"}</h2>
     <div class="field"><label for="g_name">Tên trạm</label><input class="inp" id="g_name" value="${esc(g.name || "")}" placeholder="Nhà anh Hùng - Sầm Sơn"></div>
     <div class="field"><label for="g_prof">Dòng inverter</label><select class="inp" id="g_prof">${(S.profiles || []).map((p) => `<option value="${p.id}" ${p.id === (g.profile || "deye_hybrid") ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select></div>
+    <div id="g_inv">
     <div class="row2"><div class="field"><label for="g_mppt">Số MPPT</label><input class="inp" id="g_mppt" type="number" min="1" max="12" value="${P0.mppt ?? 2}"></div>
     <div class="field"><label for="g_phase">Số pha</label><select class="inp" id="g_phase"><option value="1" ${P0.phase == 1 ? "selected" : ""}>1 pha</option><option value="2" ${P0.phase == 2 ? "selected" : ""}>2 pha (split)</option><option value="3" ${P0.phase == 3 ? "selected" : ""}>3 pha</option></select></div></div>
     <div class="row2"><div class="field"><label for="g_pack">Số pack pin (BMS)</label><input class="inp" id="g_pack" type="number" min="0" max="20" value="${P0.pack ?? 1}"></div>
@@ -1945,14 +1948,19 @@ function gatewayForm(g) {
     <div class="field"><label for="g_bms">BMS đọc từng cell</label><select class="inp" id="g_bms"><option value="">Không</option><option value="jbd" ${g.bms_kind === "jbd" ? "selected" : ""}>JBD / Xiaoxiang</option><option value="daly" ${g.bms_kind === "daly" ? "selected" : ""}>Daly</option><option value="topbms" ${g.bms_kind === "topbms" ? "selected" : ""}>Top BMS (pin cao áp)</option></select></div></div>
     <div class="row2"><div class="field"><label for="g_bmst">Kết nối BMS</label><select class="inp" id="g_bmst"><option value="uart" ${g.bms_transport !== "ble" ? "selected" : ""}>UART / RS485</option><option value="ble" ${g.bms_transport === "ble" ? "selected" : ""}>Bluetooth</option></select></div>
     <div class="field"><label for="g_blen">Tên Bluetooth BMS</label><input class="inp" id="g_blen" value="${esc(g.bms_ble_names || "")}" placeholder="LS2319…, xiaoxiang"></div></div>
+    </div>
     ${!isEdit ? `<div class="row2"><div class="field"><label for="g_kwp">Công suất PV (kWp)</label><input class="inp" id="g_kwp" inputmode="decimal"></div><div class="field"><label for="g_cus">Khách hàng</label><input class="inp" id="g_cus"></div></div>` : ""}
-    ${[["g_can", "Nghe CAN pin ↔ inverter (CAN-H/CAN-L)", g.can_enabled], ["g_aw", "Cho phép cài đặt từ xa", g.allow_write], ["g_ib", "Đảo dấu công suất pin", g.invert_battery], ["g_ig", "Đảo dấu công suất lưới", g.invert_grid]]
-      .map(([id, t, on]) => `<div class="srow" style="cursor:default"><div class="nm"><div>${t}</div></div><button class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}"></button></div>`).join("")}
+    <div id="g_inv2">${[["g_can", "Nghe CAN pin ↔ inverter (CAN-H/CAN-L)", g.can_enabled], ["g_aw", "Cho phép cài đặt từ xa", g.allow_write], ["g_ib", "Đảo dấu công suất pin", g.invert_battery], ["g_ig", "Đảo dấu công suất lưới", g.invert_grid]]
+      .map(([id, t, on]) => `<div class="srow" style="cursor:default"><div class="nm"><div>${t}</div></div><button class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}"></button></div>`).join("")}</div>
+    <p class="note" id="g_insnote" style="display:none">Bộ INSOLAR BMS tự gửi dữ liệu pin lên đây 10 giây/lần qua Wi-Fi có internet. Không cần cài thêm gì khác.</p>
     <p class="small" id="g_err" style="color:var(--danger);min-height:18px"></p>
     <div class="row2"><button class="btn" id="g_x">Huỷ</button><button class="btn pri" id="g_ok">${isEdit ? "Lưu" : "Tạo gateway"}</button></div>
     ${isEdit ? `<div class="row2 mt"><button class="btn" id="g_rk">Cấp lại khóa</button><button class="btn dan" id="g_del">Xóa</button></div>` : ""}`);
   document.querySelectorAll("#sheet .switch").forEach((b) => (b.onclick = () => { b.classList.toggle("on"); b.setAttribute("aria-checked", b.classList.contains("on")); }));
   $("#g_tr").onchange = (e) => ($("#g_v5").style.display = e.target.value === "solarman_v5" ? "" : "none");
+  // MỚI (30/11/2026): bộ INSOLAR BMS không đọc inverter → ẩn các ô RS485/CAN/BMS
+  const insMode = () => { const ins = $("#g_prof").value === "insolar_bms"; $("#g_inv").style.display = $("#g_inv2").style.display = ins ? "none" : ""; $("#g_insnote").style.display = ins ? "" : "none"; };
+  $("#g_prof").onchange = insMode; insMode();
   $("#g_x").onclick = closeSheet;
   const on = (id) => $("#" + id).classList.contains("on");
   $("#g_ok").onclick = async () => {
@@ -1964,17 +1972,21 @@ function gatewayForm(g) {
     if (!body.name) { $("#g_err").textContent = "Nhập tên trạm"; return; }
     try {
       if (isEdit) { await api(`/api/gateways/${g.id}`, { method: "PATCH", body: JSON.stringify(body) }); closeSheet(); toast("Đã lưu, gateway nhận cấu hình mới"); renderGateways(); }
-      else { const r = await api("/api/gateways", { method: "POST", body: JSON.stringify(body) }); showKey(r.id, r.key); renderGateways(); }
+      else { const r = await api("/api/gateways", { method: "POST", body: JSON.stringify(body) }); showKey(r.id, r.key, body.profile); renderGateways(); }
     } catch (e) { $("#g_err").textContent = e.message; }
   };
   if (isEdit) {
-    $("#g_rk").onclick = () => confirmSheet("Cấp lại khóa", "Gateway đang chạy sẽ bị ngắt cho tới khi nhập khóa mới.", async () => { const r = await api(`/api/gateways/${g.id}/rekey`, { method: "POST" }); setTimeout(() => showKey(g.id, r.key), 300); });
+    $("#g_rk").onclick = () => confirmSheet("Cấp lại khóa", "Gateway đang chạy sẽ bị ngắt cho tới khi nhập khóa mới.", async () => { const r = await api(`/api/gateways/${g.id}/rekey`, { method: "POST" }); setTimeout(() => showKey(g.id, r.key, g.profile), 300); });
     $("#g_del").onclick = () => confirmSheet("Xóa gateway", "Xóa gateway cùng trạm và toàn bộ lịch sử của nó?", async () => { await api(`/api/gateways/${g.id}`, { method: "DELETE" }); renderGateways(); });
   }
 }
-function showKey(id, key) {
-  const server = location.origin.replace(/^http/, "ws");
-  openSheet(`<h2>Thông tin nạp vào gateway</h2><p class="small muted" style="margin-top:0">Khóa chỉ hiện một lần. Nhập 3 dòng này trong trang cấu hình WiFi của ESP32 (phát WiFi tên <b>INSOLAR-GW</b>).</p>
+function showKey(id, key, profile) {
+  // SỬA (30/11/2026): bộ INSOLAR BMS dùng địa chỉ https và nhập ở trang Cài đặt của mạch
+  const ins = profile === "insolar_bms";
+  const server = ins ? location.origin : location.origin.replace(/^http/, "ws");
+  openSheet(`<h2>Thông tin nạp vào gateway</h2><p class="small muted" style="margin-top:0">Khóa chỉ hiện một lần. ${ins
+    ? "Trên mạch INSOLAR BMS: mở <b>Cài đặt</b> › mục <b>Integration settings</b>, bật <b>INSOLAR Monitor</b> rồi nhập 3 dòng này, lưu và khởi động lại mạch. Mạch cần Wi-Fi có internet."
+    : "Nhập 3 dòng này trong trang cấu hình WiFi của ESP32 (phát WiFi tên <b>INSOLAR-GW</b>)."}</p>
     ${[["Máy chủ", server], ["Gateway ID", id], ["Khóa", key]].map(([k, v]) => `<div class="field"><label>${k}</label><div class="kpair"><code>${esc(v)}</code><button class="icobtn" data-cp="${esc(v)}" aria-label="Sao chép ${k}">${ico("copy")}</button></div></div>`).join("")}
     <button class="btn pri full mt" id="k_ok">Xong</button>`);
   document.querySelectorAll("[data-cp]").forEach((b) => (b.onclick = () => navigator.clipboard.writeText(b.dataset.cp).then(() => toast("Đã sao chép"), () => toast("Hãy chọn và sao chép thủ công"))));

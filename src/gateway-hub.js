@@ -5,6 +5,7 @@ import { prepare, decode, settingsSchema, encodeWrite } from "./lib/modbus-profi
 import { fromModbus, mergeBattery, summary } from "./lib/canonical.js";
 import { decodeCan } from "./lib/can.js";
 import { decodeBms, bmsRequests, topbmsInfo } from "./lib/bms.js";
+import { detailFromInsolarBms } from "./lib/insolar-bms.js";
 
 const FLUSH_MS = 5 * 60e3;
 const PERSIST_MS = 60e3;
@@ -33,7 +34,8 @@ export class GatewayHub extends DurableObject {
   }
 
   online() {
-    return this.ctx.getWebSockets().length > 0;
+    // SỬA (30/11/2026): bộ INSOLAR BMS không giữ WebSocket mà gửi HTTP 10 s/lần → coi là trực tuyến nếu gửi trong 60 s
+    return this.ctx.getWebSockets().length > 0 || Date.now() - (this.lastPush || 0) < 60e3;
   }
 
   config() {
@@ -70,6 +72,30 @@ export class GatewayHub extends DurableObject {
       this.ctx.waitUntil(this.env.DB.prepare("UPDATE gateways SET last_seen=?2, ip=?3 WHERE id=?1")
         .bind(this.gw.id, new Date().toISOString(), req.headers.get("CF-Connecting-IP")).run());
       return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+
+    // MỚI (30/11/2026): bộ chuyển đổi pin INSOLAR BMS gửi gói JSON (đã xác thực ở Worker) — giữ trong bộ nhớ, ghi D1 5 phút/lần
+    if (p === "/push" && req.method === "POST") {
+      this.gw = JSON.parse(req.headers.get("X-Gateway"));
+      let j;
+      try { j = await req.json(); } catch { return json({ error: "JSON không hợp lệ" }, 400); }
+      if (!j || typeof j !== "object" || Array.isArray(j)) return json({ error: "JSON không hợp lệ" }, 400);
+      const now = Date.now();
+      const first = !this.lastPush;
+      this.lastPush = now;
+      this.gw.fw = typeof j.fw === "string" ? j.fw.slice(0, 40) : this.gw.fw;
+      this.latest = detailFromInsolarBms(j, this.gw);
+      if (now - this.lastPersist > PERSIST_MS || first) {
+        this.lastPersist = now;
+        await this.ctx.storage.put({ latest: this.latest, gw: this.gw });
+      }
+      if (first || now - this.lastFlush > FLUSH_MS) {
+        this.lastFlush = now;
+        await this.ctx.storage.put("lastFlush", now);
+        await this.flush();
+        await this.env.DB.prepare("UPDATE gateways SET fw=?2, ip=?3 WHERE id=?1").bind(this.gw.id, this.gw.fw || null, req.headers.get("CF-Connecting-IP")).run();
+      }
+      return json({ ok: true });
     }
 
     if (p === "/live") {
